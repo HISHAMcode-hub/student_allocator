@@ -342,22 +342,27 @@ function finalizeAllocation(states, studentsIn){
 =================================================================================================== */
 const MAX_TYPES = 3;
 
-// Derives the day-to-day variation from the exam date (+ FN/AN session). The same date and
-// session always give the same layout, so re-running an allocation is repeatable. With no
-// exam date set, nothing is varied (original behaviour).
+// Derives the day-to-day variation from the exam date (+ FN/AN session). Each exam sitting gets
+// a sequence number (dayNum*2 + AN). That number drives, with no hashing or randomness:
+//   - room round-robin: the room order is rotated by `step` rooms, so the same roll-number run
+//     lands in a different room each sitting;
+//   - course rotation: the course order is rotated by `step` courses, so tied courses pair up
+//     differently as neighbours each sitting;
+//   - column mirroring: columns fill right-to-left on alternate sittings.
+// The same date and session always give the same layout (repeatable). With no exam date set,
+// nothing is varied (original behaviour).
 function dayVariation(){
   const t = examDate ? Date.parse(examDate + 'T00:00:00Z') : NaN;
-  if(isNaN(t)) return { active: false, mirror: false, frac: () => 0 };
+  if(isNaN(t)) return { active: false, mirror: false, step: 0 };
   const dayNum = Math.floor(t / 86400000);
   const an = examSession === 'AN' ? 1 : 0;
-  const key = dayNum * 2 + an;
-  const frac = course => {            // stable pseudo-random number in [0,1) per course per day
-    let h = 2166136261;
-    const str = course + '|' + key;
-    for(let i = 0; i < str.length; i++){ h ^= str.charCodeAt(i); h = Math.imul(h, 16777619) >>> 0; }
-    return h / 4294967296;
-  };
-  return { active: true, mirror: (dayNum + an) % 2 === 1, frac };
+  const step = dayNum * 2 + an;
+  return { active: true, mirror: step % 2 === 1, step };
+}
+function rotateBy(arr, k){
+  if(!arr.length) return arr.slice();
+  const n = ((k % arr.length) + arr.length) % arr.length;
+  return arr.slice(n).concat(arr.slice(0, n));
 }
 
 function runAllocationColumnFill(roomsIn, studentsIn, presetStates){
@@ -370,16 +375,13 @@ function runAllocationColumnFill(roomsIn, studentsIn, presetStates){
   courseOrder.forEach(c => courseGroups[c].sort((a,b) =>
     a.regno.localeCompare(b.regno, undefined, { numeric: true, sensitivity: 'base' })
   ));
-  // Day-to-day variation: start each course's roll-number run at a different point (wrapping
-  // round) and, on alternate days, fill the columns right-to-left. Without this the same
-  // students end up beside each other on every exam day.
+  // Day-to-day variation: rotate the course order (affects which courses win ties and so
+  // who sits beside whom), rotate the room order (round robin, applied below) and, on
+  // alternate sittings, fill the columns right-to-left.
   const variation = dayVariation();
   if(variation.active){
-    courseOrder.forEach(c => {
-      const list = courseGroups[c];
-      const k = Math.floor(variation.frac(c) * list.length);
-      if(k > 0) courseGroups[c] = list.slice(k).concat(list.slice(0, k));
-    });
+    const rotated = rotateBy(courseOrder, variation.step);
+    courseOrder.length = 0; rotated.forEach(c => courseOrder.push(c));
   }
 
   const remainingOf = c => courseGroups[c].length;
@@ -394,7 +396,10 @@ function runAllocationColumnFill(roomsIn, studentsIn, presetStates){
     return best;
   }
 
-  const states = roomsIn.map(room => freshState(room, presetStates));
+  // Room round robin: rotate which room is filled first, so each course's run of roll numbers
+  // moves to a different room every sitting.
+  const roomOrder = variation.active ? rotateBy(roomsIn, variation.step) : roomsIn;
+  const states = roomOrder.map(room => freshState(room, presetStates));
 
   // Seats still open anywhere (this seat and everything after it) - used to decide whether an
   // empty seat can be afforded.
@@ -479,6 +484,8 @@ function runAllocationColumnFill(roomsIn, studentsIn, presetStates){
 ================================================================================================ */
 function backtrackPlaceUnplaced(states, unplaced){
   const MAX_DEPTH = 4;
+  const STEP_LIMIT = 20000; // search-effort cap per student: stops the recursion exploding on big or single-course batches
+  let steps = 0;
   const placed = [];
 
   // Seats that must not hold the same course: left, right and the four diagonals.
@@ -521,6 +528,7 @@ function backtrackPlaceUnplaced(states, unplaced){
     for(const st of states){
       for(let r=0; r<st.R; r++){
         for(let c=0; c<st.C; c++){
+          if(++steps > STEP_LIMIT) return false;
           if(fromSt === st && r === fromR && c === fromC) continue;
           if(st.grid[r][c]) continue; // must be empty
           const key = seatKey(st, r, c);
@@ -539,6 +547,7 @@ function backtrackPlaceUnplaced(states, unplaced){
     for(const st of states){
       for(let r=0; r<st.R; r++){
         for(let c=0; c<st.C; c++){
+          if(++steps > STEP_LIMIT) return false;
           if(fromSt === st && r === fromR && c === fromC) continue;
           if(st.grid[r][c]) continue;
           const key = seatKey(st, r, c);
@@ -563,11 +572,55 @@ function backtrackPlaceUnplaced(states, unplaced){
   }
 
   unplaced.forEach(student => {
+    steps = 0;
     const ok = relocateToSafeSeat(student, null, -1, -1, 0, new Set());
     if(ok) placed.push(student);
   });
 
   return placed;
+}
+
+/* ===================== last resort: relaxed seating (never leave anyone without a seat) =====
+   If strict rules and the rescue pass still leave students unplaced while empty seats exist
+   (typical when one course is more than about half of all seats), seat them anyway in the
+   least-bad seat instead of leaving them out: fewest same-course neighbours, with a left/right
+   neighbour counted worse (3) than a diagonal one (1). Ties go to the emptiest room, so the
+   compromise is spread out, not piled into one room. One linear scan per student, so it
+   cannot hang. Students seated this way are counted and reported so invigilators can watch them.
+=============================================================================================== */
+function relaxedPlaceUnplaced(states, unplaced){
+  const empties = [];
+  states.forEach((st, si) => { for(let r=0;r<st.R;r++) for(let c=0;c<st.C;c++) if(!st.grid[r][c]) empties.push([si,r,c]); });
+  let placed = 0, withSideBySide = 0;
+  const used = new Uint8Array(empties.length);
+  for(const student of unplaced){
+    let best = -1, bestScore = Infinity, bestFill = Infinity;
+    for(let i=0;i<empties.length;i++){
+      if(used[i]) continue;
+      const [si,r,c] = empties[i], st = states[si];
+      let score = 0;
+      for(const nc of [c-1,c+1]){
+        if(nc<0||nc>=st.C) continue;
+        for(const nr of [r-1,r,r+1]){
+          if(nr<0||nr>=st.R) continue;
+          const o = st.grid[nr][nc];
+          if(o && o.course === student.course) score += (nr===r) ? 3 : 1;
+        }
+      }
+      const fill = st.seatsFilled / (st.R*st.C);
+      if(score < bestScore || (score === bestScore && fill < bestFill)){
+        best = i; bestScore = score; bestFill = fill;
+        if(score === 0 && fill === 0) break;
+      }
+    }
+    if(best < 0) break; // no empty seats left
+    const [si,r,c] = empties[best], st = states[si];
+    st.grid[r][c] = student; st.seatsFilled++;
+    st.placedInRoom[student.course] = (st.placedInRoom[student.course] || 0) + 1;
+    used[best] = 1; placed++;
+    if(bestScore >= 3) withSideBySide++;
+  }
+  return { placed, withSideBySide };
 }
 
 const ALLOC_ALGORITHMS = {
@@ -650,6 +703,17 @@ function runFullAllocation(roomsIn, studentsIn, strategy){
     }
   }
 
+  // Last resort: anyone still without a seat (while empty seats remain) gets the least-bad seat.
+  let relaxedCount = 0, relaxedSideBySide = 0;
+  if(pass2.unplaced.length){
+    const rel = relaxedPlaceUnplaced(pass2.states, pass2.unplaced);
+    if(rel.placed){
+      relaxedCount = rel.placed; relaxedSideBySide = rel.withSideBySide;
+      const rebuilt = finalizeAllocation(pass2.states, remainingStudents);
+      pass2 = { ...pass2, allocation: rebuilt.allocation, unplaced: rebuilt.unplaced };
+    }
+  }
+
   const groundFloorNote = illStudents.length ? {
     needed: illStudents.length,
     placedOnGround: illStudents.length - illUnplacedOnGround.length,
@@ -658,7 +722,7 @@ function runFullAllocation(roomsIn, studentsIn, strategy){
 
   const quality = computeQualityMetrics(pass2.states);
 
-  return { allocation: pass2.allocation, unplaced: pass2.unplaced, groundFloorNote, quality, rescuedCount };
+  return { allocation: pass2.allocation, unplaced: pass2.unplaced, groundFloorNote, quality, rescuedCount, relaxedCount, relaxedSideBySide };
 }
 
 
@@ -1678,7 +1742,7 @@ async function runAllocationClick(){
   const roomsForAlgo = rooms.map(r => ({ id:r.id, name:r.name, session:r.session, rows:r.rows, cols:r.cols, groundFloor: !!r.groundFloor }));
   const studentsForAlgo = students.map(s => ({ id:s.id, regno:s.regno, name:s.name, course:s.course, subject:s.subject||'', groundFloor: !!s.groundFloor }));
 
-  const { allocation, unplaced, groundFloorNote, quality, rescuedCount } = runFullAllocation(roomsForAlgo, studentsForAlgo, allocStrategy);
+  const { allocation, unplaced, groundFloorNote, quality, rescuedCount, relaxedCount, relaxedSideBySide } = runFullAllocation(roomsForAlgo, studentsForAlgo, allocStrategy);
   const totalSeats = allocation.reduce((s,rd)=>s+rd.R*rd.C,0);
 
   // Flatten to the same shape allocate.php built for display (seats keyed by room, in original room order).
@@ -1711,6 +1775,7 @@ async function runAllocationClick(){
     groundFloorNote,
     strategy: allocStrategy,
     quality,
+    relaxedCount: relaxedCount || 0,
   };
   await saveRun();
 
@@ -1723,6 +1788,9 @@ async function runAllocationClick(){
     : `All ${students.length} students allocated.`;
   if(rescuedCount){
     noticeMsg += ` (Backtrack rescue seated ${rescuedCount} student(s) initially left unplaced.)`;
+  }
+  if(relaxedCount){
+    noticeMsg += ` ${relaxedCount} student(s) could not be seated under the strict neighbour rule (one course is too large for the seats available), so they were given the least-bad free seat${relaxedSideBySide ? ` — ${relaxedSideBySide} of them sit beside a same-course student, so please watch those seats` : ''}.`;
   }
   if(groundFloorNote){
     noticeMsg += groundFloorNote.noGroundRooms
