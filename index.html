@@ -212,6 +212,7 @@ let pendingImport = null; // { type:'students'|'rooms', grid:[[...]], headerRow:
 const VIEWER_URL = 'https://hishamcode-hub.github.io/student_allocator/'; // fixed: hosted copy of this file that the QR code opens
 let viewerUrl = VIEWER_URL;
 let includeQr = true; // option: print the QR code on the Display PDF
+let excludedRoomIds = []; // rooms unticked in the Run Allocation card (new rooms are included by default)
 let publish = { enabled: false, mode: 'now', publishAt: null };
 async function savePublish(){ await dbSet('publish', publish); }
 let importSchemas = { students: [], rooms: [] }; // named, reusable column mappings per file "shape"
@@ -225,6 +226,7 @@ async function loadAll(){
   examName = await dbGet('exam_name', '');
   publish = await dbGet('publish', publish);
   includeQr = await dbGet('include_qr', true);
+  excludedRoomIds = await dbGet('alloc_excluded_rooms', []);
   allocStrategy = await dbGet('alloc_strategy', 'column');
   importSchemas = await dbGet('import_schemas', { students: [], rooms: [] });
   if(!importSchemas.students) importSchemas.students = [];
@@ -235,6 +237,17 @@ async function saveRooms(){ await dbSet('rooms', rooms); }
 async function saveStudents(){ await dbSet('students', students); }
 async function saveRun(){ await dbSet('allocation_run', run); }
 async function saveExamDate(){ await dbSet('exam_date', examDate); }
+async function saveExcludedRooms(){ await dbSet('alloc_excluded_rooms', excludedRoomIds); }
+function selectedRooms(){ return rooms.filter(r => !excludedRoomIds.includes(r.id)); }
+async function toggleAllocRoom(id, on){
+  excludedRoomIds = excludedRoomIds.filter(x => x !== id);
+  if(!on) excludedRoomIds.push(id);
+  await saveExcludedRooms(); render();
+}
+async function setAllocRoomsAll(on){
+  excludedRoomIds = on ? [] : rooms.map(r => r.id);
+  await saveExcludedRooms(); render();
+}
 async function setIncludeQr(v){ includeQr = !!v; await dbSet('include_qr', includeQr); }
 async function saveAllocStrategy(){ await dbSet('alloc_strategy', allocStrategy); }
 async function setAllocStrategy(v){ allocStrategy = v; await saveAllocStrategy(); render(); }
@@ -342,30 +355,85 @@ function finalizeAllocation(states, studentsIn){
 =================================================================================================== */
 const MAX_TYPES = 3;
 
-// Derives the day-to-day variation from the exam date (+ FN/AN session). Each exam sitting gets
-// a sequence number (dayNum*2 + AN). That number drives, with no hashing or randomness:
-//   - room round-robin: the room order is rotated by `step` rooms, so the same roll-number run
-//     lands in a different room each sitting;
-//   - course rotation: the course order is rotated by `step` courses, so tied courses pair up
-//     differently as neighbours each sitting;
-//   - column mirroring: columns fill right-to-left on alternate sittings.
-// The same date and session always give the same layout (repeatable). With no exam date set,
-// nothing is varied (original behaviour).
+// Derives the day-to-day variation from the exam date (+ FN/AN session). The same date and
+// session always give the same layout, so re-running an allocation is repeatable. With no
+// exam date set, nothing is varied (original behaviour).
 function dayVariation(){
   const t = examDate ? Date.parse(examDate + 'T00:00:00Z') : NaN;
-  if(isNaN(t)) return { active: false, mirror: false, step: 0 };
+  if(isNaN(t)) return { active: false, mirror: false, key: 0, frac: () => 0, rng: null };
   const dayNum = Math.floor(t / 86400000);
   const an = examSession === 'AN' ? 1 : 0;
-  const step = dayNum * 2 + an;
-  return { active: true, mirror: step % 2 === 1, step };
+  const seedKey = dayNum * 2 + an;
+  const frac = course => {            // stable pseudo-random number in [0,1) per course per day
+    let h = 2166136261;
+    const str = course + '|' + seedKey;
+    for(let i = 0; i < str.length; i++){ h ^= str.charCodeAt(i); h = Math.imul(h, 16777619) >>> 0; }
+    return h / 4294967296;
+  };
+  // Seeded PRNG (mulberry32): same date+session => same shuffle, different day => different shuffle.
+  let seed = (Math.imul(seedKey, 2654435761) ^ 0x9E3779B9) >>> 0;
+  const rng = () => {
+    seed = (seed + 0x6D2B79F5) >>> 0;
+    let x = seed;
+    x = Math.imul(x ^ (x >>> 15), x | 1);
+    x ^= x + Math.imul(x ^ (x >>> 7), x | 61);
+    return ((x ^ (x >>> 14)) >>> 0) / 4294967296;
+  };
+  // Exam-day counter that skips weekends (Sat/Sun count as the following Monday), so
+  // Friday -> Monday is still just ONE step and the rotation below always moves by one.
+  const dow = new Date(t).getUTCDay();                       // 0 Sun ... 6 Sat
+  const adj = dayNum + (dow === 6 ? 2 : dow === 0 ? 1 : 0);  // weekend -> Monday
+  const adjDow = new Date(adj * 86400000).getUTCDay();       // 1..5
+  const weekIdx = Math.floor((adj - adjDow + 1) / 7);        // Monday-based week number
+  const key = weekIdx * 5 + (adjDow - 1);                    // Mon-Fri day number
+  return { active: true, mirror: false, key, frac, rng };
 }
-function rotateBy(arr, k){
-  if(!arr.length) return arr.slice();
-  const n = ((k % arr.length) + arr.length) % arr.length;
-  return arr.slice(n).concat(arr.slice(0, n));
+function seededShuffle(arr, rng){
+  const a = arr.slice();
+  for(let i = a.length - 1; i > 0; i--){ const j = Math.floor(rng() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; }
+  return a;
 }
 
+// Balancing wrapper: rooms are filled one at a time (see the rules above), which can leave the
+// last room with just a handful of students from a single course. When that happens the same
+// allocation is re-run with a per-room student limit, using the same number of rooms, so the
+// leftover is shared out and the last rooms get a proper mix of courses. Roll runs stay ascending.
 function runAllocationColumnFill(roomsIn, studentsIn, presetStates){
+  const clonePreset = p => {
+    if(!p) return p;
+    const o = {};
+    Object.keys(p).forEach(id => { o[id] = { ...p[id], grid: p[id].grid.map(r => r.slice()), placedInRoom: { ...p[id].placedInRoom } }; });
+    return o;
+  };
+  const base = fillColumnsLimited(roomsIn, studentsIn, clonePreset(presetStates), Infinity);
+  if(base.unplaced.length) return base;
+  const usedStates = base.states.filter(st => st.seatsFilled > 0);
+  const k = usedStates.length;
+  if(k < 2) return base;
+  const total = usedStates.reduce((n, st) => n + st.seatsFilled, 0);
+  const last = usedStates[k - 1].seatsFilled;
+  const avgOthers = (total - last) / (k - 1);
+  if(last >= 0.7 * avgOthers) return base;             // already well balanced
+  const maxCap = Math.max(...roomsIn.map(r => r.rows * r.cols));
+  // Try every per-room limit. Best layout = fewest single-course rooms, then the fullest "emptiest" room.
+  const rate = res => {
+    const used = res.states.filter(st => st.seatsFilled > 0);
+    const singles = used.filter(st => new Set(st.grid.flat().filter(Boolean).map(x => x.course)).size < 2).length;
+    return { singles, min: Math.min(...used.map(st => st.seatsFilled)), rooms: used.length };
+  };
+  const better = (x, y) => x.singles < y.singles || (x.singles === y.singles && x.min > y.min);
+  let best = base, bestR = rate(base);
+  for(let L = Math.ceil(total / k); L <= maxCap; L++){
+    const att = fillColumnsLimited(roomsIn, studentsIn, clonePreset(presetStates), L);
+    if(att.unplaced.length) continue;
+    const r = rate(att);
+    if(r.rooms > k) continue;
+    if(better(r, bestR)){ best = att; bestR = r; }
+  }
+  return best;
+}
+
+function fillColumnsLimited(roomsIn, studentsIn, presetStates, limit){
   const courseOrder = [];
   const courseGroups = {};
   studentsIn.forEach(s => {
@@ -375,12 +443,19 @@ function runAllocationColumnFill(roomsIn, studentsIn, presetStates){
   courseOrder.forEach(c => courseGroups[c].sort((a,b) =>
     a.regno.localeCompare(b.regno, undefined, { numeric: true, sensitivity: 'base' })
   ));
-  // Day-to-day variation: rotate the course order (affects which courses win ties and so
-  // who sits beside whom), rotate the room order (round robin, applied below) and, on
-  // alternate sittings, fill the columns right-to-left.
+  // Day-to-day variation: start each course's roll-number run at a different point (wrapping
+  // round) and, on alternate days, fill the columns right-to-left. Without this the same
+  // students end up beside each other on every exam day.
   const variation = dayVariation();
-  if(variation.active){
-    const rotated = rotateBy(courseOrder, variation.step);
+  if(variation.active && courseOrder.length > 1){
+    // MILD, date-based variation that keeps roll numbers in order: roll lists stay sorted
+    // ascending (1-10, 20-30 ... in a room, never scrambled or wrapped) and rooms/columns
+    // fill in their normal order. Only the queue of courses is rotated by one step per
+    // exam day/session, so on different dates a course lands in different rooms and sits
+    // beside different courses.
+    const n = courseOrder.length;
+    const r = ((variation.key % n) + n) % n;   // moves exactly one step per exam day
+    const rotated = courseOrder.slice(r).concat(courseOrder.slice(0, r));
     courseOrder.length = 0; rotated.forEach(c => courseOrder.push(c));
   }
 
@@ -396,18 +471,26 @@ function runAllocationColumnFill(roomsIn, studentsIn, presetStates){
     return best;
   }
 
-  // Room round robin: rotate which room is filled first, so each course's run of roll numbers
-  // moves to a different room every sitting.
-  const roomOrder = variation.active ? rotateBy(roomsIn, variation.step) : roomsIn;
-  const states = roomOrder.map(room => freshState(room, presetStates));
+  // First course in the (date-rotated) queue that still has students and is allowed here.
+  function firstInQueue(pool, ok){
+    for(const c of pool){ if(remainingOf(c) > 0 && ok(c)) return c; }
+    return null;
+  }
+
+  const states = roomsIn.map(room => freshState(room, presetStates));
 
   // Seats still open anywhere (this seat and everything after it) - used to decide whether an
   // empty seat can be afforded.
   let freeLeft = 0;
   states.forEach(st => st.grid.forEach(row => row.forEach(cell => { if(!cell) freeLeft++; })));
 
+  // Rooms are always filled in their normal order (keeps the layout simple and predictable).
   for(const st of states){
     if(!totalRemaining()) break;
+    // seats still open in this room and every later one (keeps the spare-seat count right
+    // when an earlier room stopped at its student limit)
+    freeLeft = 0;
+    for(let i = states.indexOf(st); i < states.length; i++) states[i].grid.forEach(row => row.forEach(cell => { if(!cell) freeLeft++; }));
     // Courses already seated in this room (e.g. by the ground-floor pass) count towards the cap.
     const used = new Set();
     st.grid.forEach(row => row.forEach(cell => { if(cell) used.add(cell.course); }));
@@ -415,9 +498,9 @@ function runAllocationColumnFill(roomsIn, studentsIn, presetStates){
     const colOrder = Array.from({length: st.C}, (_, i) => i);
     if(variation.mirror) colOrder.reverse();
     for(const c of colOrder){
-      if(!totalRemaining()) break;
+      if(!totalRemaining() || st.seatsFilled >= limit) break;
       let cur = null; // course currently running down this column
-      for(let r=0; r<st.R && totalRemaining(); r++){
+      for(let r=0; r<st.R && totalRemaining() && st.seatsFilled < limit; r++){
         if(st.grid[r][c]) { cur = st.grid[r][c].course; continue; } // pre-seated (ground floor)
         // Same course is only allowed straight above/below (same column). Left, right AND the
         // four diagonal seats must all be a different course.
@@ -437,9 +520,12 @@ function runAllocationColumnFill(roomsIn, studentsIn, presetStates){
         // a) keep the column's current course going (keeps roll numbers consecutive)
         if(cur && remainingOf(cur) > 0 && allowed(cur)) pick = cur;
         // b) another course already in this room
-        if(pick === null) pick = largest([...used], allowed);
+        // (with an exam date set, ties are decided by the rotated course queue, not by size,
+        //  so the queue rotation really moves courses to different rooms each day)
+        const choose = (pool, ok) => variation.active ? firstInQueue(pool, ok) : largest(pool, ok);
+        if(pick === null) pick = choose(courseOrder.filter(x => used.has(x)), allowed);
         // c) bring in a new course while the room has fewer than 3
-        if(pick === null && used.size < MAX_TYPES) pick = largest(courseOrder.filter(x => !used.has(x)), allowed);
+        if(pick === null && used.size < MAX_TYPES) pick = choose(courseOrder.filter(x => !used.has(x)), allowed);
         // d) cap would be exceeded: leave the seat empty if spare seats exist, else relax the cap
         if(pick === null && slack <= 0) pick = largest(courseOrder, allowed);
 
@@ -484,8 +570,6 @@ function runAllocationColumnFill(roomsIn, studentsIn, presetStates){
 ================================================================================================ */
 function backtrackPlaceUnplaced(states, unplaced){
   const MAX_DEPTH = 4;
-  const STEP_LIMIT = 20000; // search-effort cap per student: stops the recursion exploding on big or single-course batches
-  let steps = 0;
   const placed = [];
 
   // Seats that must not hold the same course: left, right and the four diagonals.
@@ -528,7 +612,6 @@ function backtrackPlaceUnplaced(states, unplaced){
     for(const st of states){
       for(let r=0; r<st.R; r++){
         for(let c=0; c<st.C; c++){
-          if(++steps > STEP_LIMIT) return false;
           if(fromSt === st && r === fromR && c === fromC) continue;
           if(st.grid[r][c]) continue; // must be empty
           const key = seatKey(st, r, c);
@@ -547,7 +630,6 @@ function backtrackPlaceUnplaced(states, unplaced){
     for(const st of states){
       for(let r=0; r<st.R; r++){
         for(let c=0; c<st.C; c++){
-          if(++steps > STEP_LIMIT) return false;
           if(fromSt === st && r === fromR && c === fromC) continue;
           if(st.grid[r][c]) continue;
           const key = seatKey(st, r, c);
@@ -572,55 +654,11 @@ function backtrackPlaceUnplaced(states, unplaced){
   }
 
   unplaced.forEach(student => {
-    steps = 0;
     const ok = relocateToSafeSeat(student, null, -1, -1, 0, new Set());
     if(ok) placed.push(student);
   });
 
   return placed;
-}
-
-/* ===================== last resort: relaxed seating (never leave anyone without a seat) =====
-   If strict rules and the rescue pass still leave students unplaced while empty seats exist
-   (typical when one course is more than about half of all seats), seat them anyway in the
-   least-bad seat instead of leaving them out: fewest same-course neighbours, with a left/right
-   neighbour counted worse (3) than a diagonal one (1). Ties go to the emptiest room, so the
-   compromise is spread out, not piled into one room. One linear scan per student, so it
-   cannot hang. Students seated this way are counted and reported so invigilators can watch them.
-=============================================================================================== */
-function relaxedPlaceUnplaced(states, unplaced){
-  const empties = [];
-  states.forEach((st, si) => { for(let r=0;r<st.R;r++) for(let c=0;c<st.C;c++) if(!st.grid[r][c]) empties.push([si,r,c]); });
-  let placed = 0, withSideBySide = 0;
-  const used = new Uint8Array(empties.length);
-  for(const student of unplaced){
-    let best = -1, bestScore = Infinity, bestFill = Infinity;
-    for(let i=0;i<empties.length;i++){
-      if(used[i]) continue;
-      const [si,r,c] = empties[i], st = states[si];
-      let score = 0;
-      for(const nc of [c-1,c+1]){
-        if(nc<0||nc>=st.C) continue;
-        for(const nr of [r-1,r,r+1]){
-          if(nr<0||nr>=st.R) continue;
-          const o = st.grid[nr][nc];
-          if(o && o.course === student.course) score += (nr===r) ? 3 : 1;
-        }
-      }
-      const fill = st.seatsFilled / (st.R*st.C);
-      if(score < bestScore || (score === bestScore && fill < bestFill)){
-        best = i; bestScore = score; bestFill = fill;
-        if(score === 0 && fill === 0) break;
-      }
-    }
-    if(best < 0) break; // no empty seats left
-    const [si,r,c] = empties[best], st = states[si];
-    st.grid[r][c] = student; st.seatsFilled++;
-    st.placedInRoom[student.course] = (st.placedInRoom[student.course] || 0) + 1;
-    used[best] = 1; placed++;
-    if(bestScore >= 3) withSideBySide++;
-  }
-  return { placed, withSideBySide };
 }
 
 const ALLOC_ALGORITHMS = {
@@ -703,17 +741,6 @@ function runFullAllocation(roomsIn, studentsIn, strategy){
     }
   }
 
-  // Last resort: anyone still without a seat (while empty seats remain) gets the least-bad seat.
-  let relaxedCount = 0, relaxedSideBySide = 0;
-  if(pass2.unplaced.length){
-    const rel = relaxedPlaceUnplaced(pass2.states, pass2.unplaced);
-    if(rel.placed){
-      relaxedCount = rel.placed; relaxedSideBySide = rel.withSideBySide;
-      const rebuilt = finalizeAllocation(pass2.states, remainingStudents);
-      pass2 = { ...pass2, allocation: rebuilt.allocation, unplaced: rebuilt.unplaced };
-    }
-  }
-
   const groundFloorNote = illStudents.length ? {
     needed: illStudents.length,
     placedOnGround: illStudents.length - illUnplacedOnGround.length,
@@ -722,7 +749,7 @@ function runFullAllocation(roomsIn, studentsIn, strategy){
 
   const quality = computeQualityMetrics(pass2.states);
 
-  return { allocation: pass2.allocation, unplaced: pass2.unplaced, groundFloorNote, quality, rescuedCount, relaxedCount, relaxedSideBySide };
+  return { allocation: pass2.allocation, unplaced: pass2.unplaced, groundFloorNote, quality, rescuedCount };
 }
 
 
@@ -1318,6 +1345,7 @@ function buildDisplayAllocation(){
 
 function renderAllocate(){
   const roomCount = rooms.length, studentCount = students.length;
+  const selCount = selectedRooms().length, selSeats = selectedRooms().reduce((n,r)=>n+r.rows*r.cols,0);
   const { allocation, courses } = buildDisplayAllocation();
   const courseColorMap = courseColors(courses);
 
@@ -1342,12 +1370,28 @@ function renderAllocate(){
       <label style="font-size:.82rem;font-weight:600;display:flex;align-items:center">Exam</label>
       <input type="text" id="exam-name" value="${esc(examName)}" placeholder="e.g. B Tech S8 (R,S) Regular" onchange="setExamName(this.value)">
     </div>
+    ${roomCount ? `
+    <div style="margin:.2rem 0 .8rem">
+      <div style="display:flex;align-items:center;gap:.5rem;flex-wrap:wrap;margin-bottom:.35rem">
+        <span style="font-size:.82rem;font-weight:600">Rooms to use</span>
+        <span class="chip chip-wait" style="font-weight:600">${selCount} of ${roomCount} selected · ${selSeats} seats</span>
+        <button class="btn btn-ghost btn-sm" style="margin-left:auto" onclick="setAllocRoomsAll(true)">Select all</button>
+        <button class="btn btn-ghost btn-sm" onclick="setAllocRoomsAll(false)">Clear</button>
+      </div>
+      <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:.35rem;max-height:200px;overflow-y:auto;border:1px solid var(--border);border-radius:8px;padding:.5rem">
+        ${rooms.map(r => `
+        <label style="display:flex;align-items:center;gap:.45rem;font-size:.8rem;cursor:pointer">
+          <input type="checkbox" style="width:auto" ${excludedRoomIds.includes(r.id) ? '' : 'checked'} onchange="toggleAllocRoom(${r.id}, this.checked)">
+          <span>Room ${esc(r.name)} <span style="color:var(--text3)">(${r.rows*r.cols})${r.groundFloor ? ' · GF' : ''}</span></span>
+        </label>`).join('')}
+      </div>
+    </div>` : ''}
     <label style="display:flex;align-items:center;gap:.5rem;font-size:.82rem;font-weight:600;margin:.2rem 0 .8rem;cursor:pointer">
       <input type="checkbox" ${includeQr ? 'checked' : ''} onchange="setIncludeQr(this.checked)" style="width:auto">
       Include QR code in PDFs (top-right of every page) <span style="font-weight:400;color:var(--text3)">(students scan it to find their room &amp; seat)</span>
     </label>
     <div class="row-actions">
-      <button class="btn btn-primary" onclick="runAllocationClick()" ${(!roomCount||!studentCount) ? 'disabled' : ''}>⚡ Run Allocation</button>
+      <button class="btn btn-primary" onclick="runAllocationClick()" ${(!selCount||!studentCount) ? 'disabled' : ''}>⚡ Run Allocation</button>
       ${run ? `
         <button class="btn btn-green" onclick="printExport('display')" title="Large, clean seat charts for notice boards">🖨 Display PDF</button>
         <button class="btn btn-green" onclick="printExport('asis')" title="Full sheets with attendance block and summary">🖨 As-is PDF (with attendance)</button>
@@ -1734,19 +1778,22 @@ function dateLineHtml(){
 }
 async function runAllocationClick(){
   swapHistory.length = 0; selSeat = null;
-  if(!rooms.length || !students.length){
-    window.__allocNotice = 'Add at least one room and one student before running allocation.';
+  const useRooms = selectedRooms();
+  if(!useRooms.length || !students.length){
+    window.__allocNotice = !rooms.length || !students.length
+      ? 'Add at least one room and one student before running allocation.'
+      : 'Tick at least one room to use for allocation.';
     render();
     return;
   }
-  const roomsForAlgo = rooms.map(r => ({ id:r.id, name:r.name, session:r.session, rows:r.rows, cols:r.cols, groundFloor: !!r.groundFloor }));
+  const roomsForAlgo = useRooms.map(r => ({ id:r.id, name:r.name, session:r.session, rows:r.rows, cols:r.cols, groundFloor: !!r.groundFloor }));
   const studentsForAlgo = students.map(s => ({ id:s.id, regno:s.regno, name:s.name, course:s.course, subject:s.subject||'', groundFloor: !!s.groundFloor }));
 
-  const { allocation, unplaced, groundFloorNote, quality, rescuedCount, relaxedCount, relaxedSideBySide } = runFullAllocation(roomsForAlgo, studentsForAlgo, allocStrategy);
+  const { allocation, unplaced, groundFloorNote, quality, rescuedCount } = runFullAllocation(roomsForAlgo, studentsForAlgo, allocStrategy);
   const totalSeats = allocation.reduce((s,rd)=>s+rd.R*rd.C,0);
 
   // Flatten to the same shape allocate.php built for display (seats keyed by room, in original room order).
-  const displayAlloc = rooms.map(room => {
+  const displayAlloc = useRooms.map(room => {
     const rd = allocation.find(a => a.room.id === room.id);
     const seats = [];
     if(rd){
@@ -1775,7 +1822,6 @@ async function runAllocationClick(){
     groundFloorNote,
     strategy: allocStrategy,
     quality,
-    relaxedCount: relaxedCount || 0,
   };
   await saveRun();
 
@@ -1788,9 +1834,6 @@ async function runAllocationClick(){
     : `All ${students.length} students allocated.`;
   if(rescuedCount){
     noticeMsg += ` (Backtrack rescue seated ${rescuedCount} student(s) initially left unplaced.)`;
-  }
-  if(relaxedCount){
-    noticeMsg += ` ${relaxedCount} student(s) could not be seated under the strict neighbour rule (one course is too large for the seats available), so they were given the least-bad free seat${relaxedSideBySide ? ` — ${relaxedSideBySide} of them sit beside a same-course student, so please watch those seats` : ''}.`;
   }
   if(groundFloorNote){
     noticeMsg += groundFloorNote.noGroundRooms
@@ -2357,8 +2400,8 @@ function printExport(mode){
       </div>
     </div>
     ${withQr && qrSvg ? (headerQrOk
-      ? `<div class="band-qr"><span class="qrtxt">Scan to find<br>your room<br>&amp; seat</span><span class="qrbox"><span class="qr">${qrSvg}</span></span></div>`
-      : `<div class="band-qr nobig"><span class="qrtxt"><br><br><br></span></div>`) : ''}
+      ? `<div class="band-qr"><span class="qrbox"><span class="qr">${qrSvg}</span></span></div>`
+      : '') : ''}
   </div>`;
 
   /* ---------- one seating chart per room ---------- */
@@ -2370,13 +2413,13 @@ function printExport(mode){
     const entries = Object.entries(counts).sort((a,b) => b[1] - a[1]);
     const multi = entries.length > 1;   // B&W: course code is printed in each seat instead of a colour
     const avail = isDisplay ? 204 : 138;                       // mm available for the grid
-    const rowH = Math.max(6.5, Math.min(isDisplay ? 30 : 18, (avail - (R + 1) * 2.2) / Math.max(R, 1)));
+    const rowH = Math.max(8, Math.min(isDisplay ? 30 : 20, (avail - (R + 1) * 2.2) / Math.max(R, 1)));
     const compact = rowH < 12;
     // font size that keeps the longest reg. no. on ONE line inside a cell
     const cellW = (190 - 4 - (C + 1) * 2.2) / Math.max(C, 1);          // mm
     const maxLen = Math.max(8, ...rd.seats.map(x => String(x.regno || '').length));
     const inner = cellW - 6 - (compact ? (multi ? 18 : 7) : 0);                         // minus border/padding (and the inline label)
-    const fs = Math.max(7, Math.min(isDisplay ? 17 : 13.5, (inner / (maxLen * 0.64)) * 3.78));
+    const fs = Math.max(8, Math.min(isDisplay ? 20 : 16, (inner / (maxLen * 0.6)) * 3.78));
     let rows = '';
     for(let r = 0; r < R; r++){
       let cells = '';
@@ -2497,11 +2540,11 @@ function printExport(mode){
   .band-top{display:flex;align-items:center;gap:12px}
   .band-logo{width:72px;height:72px;object-fit:contain;flex-shrink:0;filter:grayscale(1) contrast(1.2)}
   .band-titles{flex:1;text-align:center}
-  .clg{font-size:11px;letter-spacing:.09em}
+  .clg{font-size:13px;font-weight:bold;letter-spacing:.09em}
   .dt{font-size:24px;font-weight:bold;letter-spacing:.05em;margin-top:2px}
-  .en{font-size:11.5px;margin-top:2px}
+  .en{font-size:13px;margin-top:2px}
   .band.hasqr{min-height:calc(var(--qrw,25mm) + 6mm)}
-  .band.hasqr .band-top{padding-right:calc(var(--qrw,25mm) + 28mm)}
+  .band.hasqr .band-top{padding-right:calc(var(--qrw,25mm) + 6mm)}
   .band-qr{position:absolute;right:2px;top:50%;transform:translateY(-50%);display:flex;align-items:center;gap:8px}
   .qrtxt{font-size:11px;font-weight:bold;line-height:1.3;text-align:right}
   .qrbox{display:block;width:var(--qrw,25mm);background:#fff;padding:0;flex-shrink:0}
@@ -2510,40 +2553,40 @@ function printExport(mode){
   .roomstrip{display:flex;align-items:center;justify-content:center;gap:12px;border-bottom:1px solid #000;padding:6px 14px}
   .rl{font-size:12px;letter-spacing:.22em;font-weight:bold}
   .rn{font-size:30px;font-weight:bold;padding:0 18px;border-radius:8px;line-height:1.35;border:2px solid #000}
-  .meta{font-size:11px}
+  .meta{font-size:13px}
   .legend{display:flex;gap:5px;flex-wrap:wrap;justify-content:center;padding:6px 14px 2px}
-  .chip{font-size:10px;border:1px solid #000;padding:1px 9px;border-radius:9px}
+  .chip{font-size:12px;border:1px solid #000;padding:2px 10px;border-radius:9px}
   table.seatgrid{width:calc(100% - 4mm);margin:0 2mm;border-collapse:separate;border-spacing:2.2mm;table-layout:fixed}
-  table.seatgrid td{border:.8px solid #000;border-radius:4px;padding:1mm 2mm;vertical-align:middle;overflow:hidden}
-  table.seatgrid td.em{border:.6px dashed #aaa}
-  .sl{display:flex;justify-content:space-between;font-size:8.5px;color:#333}
-  .cc{font-size:7px;margin-left:4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-  .rg{display:block;font-size:var(--fs,12px);font-weight:bold;white-space:nowrap;letter-spacing:.01em}
+  table.seatgrid td{border:1.2px solid #000;border-radius:4px;padding:1mm 2mm;vertical-align:middle;overflow:hidden}
+  table.seatgrid td.em{border:.8px dashed #777}
+  .sl{display:flex;justify-content:space-between;font-size:10px;font-weight:600;color:#000}
+  .cc{font-size:9px;margin-left:4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .rg{display:block;font-size:var(--fs,12px);font-weight:800;white-space:nowrap;letter-spacing:.02em}
   td.cp .sl,td.cp .rg{display:inline}
   td.cp .sl{margin-right:6px}
   td.cp .cc{margin-left:3px}
   .dsp .sl{font-size:10px}
   .attn-wrap{padding:3mm 4mm 0;break-inside:avoid}
-  table.attn{width:68%;border-collapse:collapse;font-size:11px}
+  table.attn{width:68%;border-collapse:collapse;font-size:12.5px}
   table.attn th,table.attn td{border:1px solid #000;padding:6px 8px;text-align:left}
   table.attn td{height:8mm}
   table.attn td.c{text-align:center}
   table.attn tr.sig td{height:14mm;font-weight:bold}
   .note{font-size:11px;font-weight:bold;margin-top:5px}
-  .footer{display:flex;justify-content:space-between;border-top:.5px solid #000;font-size:9px;padding:4px 2px;margin-top:3mm}
-  table.rolltbl{width:100%;border-collapse:collapse;table-layout:fixed;font-size:8px;margin-top:3mm}
-  table.rolltbl th{border:1px solid #000;padding:1.5mm;font-size:8px}
-  table.rolltbl td{border:.4px solid #888;padding:.9mm 1.5mm;vertical-align:middle;overflow-wrap:anywhere}
+  .footer{display:flex;justify-content:space-between;border-top:.5px solid #000;font-size:10.5px;padding:4px 2px;margin-top:3mm}
+  table.rolltbl{width:100%;border-collapse:collapse;table-layout:fixed;font-size:9.5px;margin-top:3mm}
+  table.rolltbl th{border:1px solid #000;padding:1.6mm;font-size:9.5px}
+  table.rolltbl td{border:.5px solid #555;padding:1.1mm 1.5mm;vertical-align:middle;overflow-wrap:anywhere}
   table.rolltbl td.c{text-align:center}
-  table.rolltbl td.rgn{font-size:9px}
-  table.rolltbl td.rno{font-size:13px;font-weight:bold;text-align:center;border:1px solid #000}
+  table.rolltbl td.rgn{font-size:10.5px;font-weight:bold}
+  table.rolltbl td.rno{font-size:15px;font-weight:bold;text-align:center;border:1px solid #000}
   table.rolltbl tbody{break-inside:avoid}
   table.rolltbl tbody tr:first-child td{border-top:1px solid #000}
   table.rolltbl tbody tr:last-child td{border-bottom:1px solid #000}
   h3.ct{text-align:center;font-size:15px;letter-spacing:.12em;margin:4mm 0 3mm}
-  table.counttbl{margin:0 auto;border-collapse:collapse;font-size:11px;min-width:60%}
+  table.counttbl{margin:0 auto;border-collapse:collapse;font-size:13px;min-width:60%}
   table.counttbl th{border:1px solid #000;padding:5px 9px}
-  table.counttbl td{border:.4px solid #888;padding:5px 9px}
+  table.counttbl td{border:.5px solid #555;padding:5px 9px}
   table.counttbl td.c{text-align:center}
   table.counttbl td.b{font-weight:bold}
   table.counttbl tr.tot td{font-weight:bold;border-top:1.5px solid #000}
