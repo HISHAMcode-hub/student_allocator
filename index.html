@@ -88,6 +88,11 @@ header p{font-size:.78rem;opacity:.78;margin-top:.15rem;font-family:'Inter',sans
 .seat{border:1px solid var(--border);border-radius:6px;padding:.18rem .28rem;display:flex;flex-direction:column;justify-content:center;min-height:46px;flex:1;min-width:0;transition:transform .1s}
 .seat.filled:hover{transform:scale(1.04)}
 .seat.empty{background:var(--surface2);border-style:dashed}
+.seat.viol-side{outline:3px solid #d92d20;outline-offset:-2px;box-shadow:0 0 0 3px rgba(217,45,32,.22)}
+.seat.viol-diag{outline:3px dashed #e8740c;outline-offset:-2px;box-shadow:0 0 0 3px rgba(232,116,12,.2)}
+.seat{position:relative}
+.viol-flag{position:absolute;top:1px;right:3px;font-size:.62rem;line-height:1;color:#d92d20;font-weight:800}
+.seat.viol-diag .viol-flag{color:#e8740c}
 .seat-sid{font-size:.52rem;color:var(--text3);font-weight:700;line-height:1}
 .seat-reg{font-weight:700;color:var(--text);font-size:.58rem;word-break:break-all;line-height:1.2;margin:.08rem 0}
 .seat-sub{font-size:.5rem;padding:.06rem .28rem;border-radius:3px;font-weight:700;color:#fff;display:inline-block}
@@ -212,7 +217,6 @@ let pendingImport = null; // { type:'students'|'rooms', grid:[[...]], headerRow:
 const VIEWER_URL = 'https://hishamcode-hub.github.io/student_allocator/'; // fixed: hosted copy of this file that the QR code opens
 let viewerUrl = VIEWER_URL;
 let includeQr = true; // option: print the QR code on the Display PDF
-let excludedRoomIds = []; // rooms unticked in the Run Allocation card (new rooms are included by default)
 let publish = { enabled: false, mode: 'now', publishAt: null };
 async function savePublish(){ await dbSet('publish', publish); }
 let importSchemas = { students: [], rooms: [] }; // named, reusable column mappings per file "shape"
@@ -226,7 +230,6 @@ async function loadAll(){
   examName = await dbGet('exam_name', '');
   publish = await dbGet('publish', publish);
   includeQr = await dbGet('include_qr', true);
-  excludedRoomIds = await dbGet('alloc_excluded_rooms', []);
   allocStrategy = await dbGet('alloc_strategy', 'column');
   importSchemas = await dbGet('import_schemas', { students: [], rooms: [] });
   if(!importSchemas.students) importSchemas.students = [];
@@ -237,21 +240,15 @@ async function saveRooms(){ await dbSet('rooms', rooms); }
 async function saveStudents(){ await dbSet('students', students); }
 async function saveRun(){ await dbSet('allocation_run', run); }
 async function saveExamDate(){ await dbSet('exam_date', examDate); }
-async function saveExcludedRooms(){ await dbSet('alloc_excluded_rooms', excludedRoomIds); }
-function selectedRooms(){ return rooms.filter(r => !excludedRoomIds.includes(r.id)); }
-async function toggleAllocRoom(id, on){
-  excludedRoomIds = excludedRoomIds.filter(x => x !== id);
-  if(!on) excludedRoomIds.push(id);
-  await saveExcludedRooms(); render();
-}
-async function setAllocRoomsAll(on){
-  excludedRoomIds = on ? [] : rooms.map(r => r.id);
-  await saveExcludedRooms(); render();
-}
 async function setIncludeQr(v){ includeQr = !!v; await dbSet('include_qr', includeQr); }
 async function saveAllocStrategy(){ await dbSet('alloc_strategy', allocStrategy); }
 async function setAllocStrategy(v){ allocStrategy = v; await saveAllocStrategy(); render(); }
 async function saveImportSchemas(){ await dbSet('import_schemas', importSchemas); }
+
+/* ===================== fixed college name / logo ===================== */
+function clgName(){ return 'Govt. College of Engineering, Kannur'; }
+function clgUpper(){ return esc(clgName().toUpperCase()); }
+function logoHtml(spacer){ return `<img class="band-logo" alt="" src="${COLLEGE_LOGO}">`; }
 
 function nextId(list){
   return list.reduce((m,x)=>Math.max(m, x.id||0), 0) + 1;
@@ -354,6 +351,7 @@ function finalizeAllocation(states, studentsIn){
       as unplaced.
 =================================================================================================== */
 const MAX_TYPES = 3;
+let ALLOC_TUNE = {};   // smart-retry options, set only inside runFullAllocation
 
 // Derives the day-to-day variation from the exam date (+ FN/AN session). The same date and
 // session always give the same layout, so re-running an allocation is repeatable. With no
@@ -458,6 +456,15 @@ function fillColumnsLimited(roomsIn, studentsIn, presetStates, limit){
     const rotated = courseOrder.slice(r).concat(courseOrder.slice(0, r));
     courseOrder.length = 0; rotated.forEach(c => courseOrder.push(c));
   }
+  // Smart-retry hooks (only used when the default layout cannot seat everyone under the strict
+  // rule): take the biggest courses first and/or start the course queue at a different course.
+  // Roll numbers inside every course still run in ascending order.
+  if(ALLOC_TUNE.bigFirst) courseOrder.sort((a,b) => courseGroups[b].length - courseGroups[a].length);
+  if(ALLOC_TUNE.rot && courseOrder.length > 1){
+    const k = ALLOC_TUNE.rot % courseOrder.length;
+    const rot2 = courseOrder.slice(k).concat(courseOrder.slice(0, k));
+    courseOrder.length = 0; rot2.forEach(c => courseOrder.push(c));
+  }
 
   const remainingOf = c => courseGroups[c].length;
   const totalRemaining = () => courseOrder.reduce((n,c) => n + courseGroups[c].length, 0);
@@ -522,7 +529,7 @@ function fillColumnsLimited(roomsIn, studentsIn, presetStates, limit){
         // b) another course already in this room
         // (with an exam date set, ties are decided by the rotated course queue, not by size,
         //  so the queue rotation really moves courses to different rooms each day)
-        const choose = (pool, ok) => variation.active ? firstInQueue(pool, ok) : largest(pool, ok);
+        const choose = (pool, ok) => (variation.active || ALLOC_TUNE.queue) ? firstInQueue(pool, ok) : largest(pool, ok);
         if(pick === null) pick = choose(courseOrder.filter(x => used.has(x)), allowed);
         // c) bring in a new course while the room has fewer than 3
         if(pick === null && used.size < MAX_TYPES) pick = choose(courseOrder.filter(x => !used.has(x)), allowed);
@@ -570,6 +577,8 @@ function fillColumnsLimited(roomsIn, studentsIn, presetStates, limit){
 ================================================================================================ */
 function backtrackPlaceUnplaced(states, unplaced){
   const MAX_DEPTH = 4;
+  const STEP_LIMIT = 20000; // search-effort cap per student: stops the recursion exploding on big or single-course batches
+  let steps = 0;
   const placed = [];
 
   // Seats that must not hold the same course: left, right and the four diagonals.
@@ -595,15 +604,28 @@ function backtrackPlaceUnplaced(states, unplaced){
 
   function seatKey(st, r, c){ return st.room.id + ':' + r + ':' + c; }
 
+  let journal = []; // moves made during the current student's search, so a failed search can be undone
   function placeStudent(st, r, c, student){
+    journal.push([st, r, c, student, 1]);
     st.grid[r][c] = student;
     st.seatsFilled++;
     st.placedInRoom[student.course] = (st.placedInRoom[student.course] || 0) + 1;
   }
 
   function vacateStudent(st, r, c){
+    const who = st.grid[r][c];
+    journal.push([st, r, c, who, 0]);
     st.grid[r][c] = null;
     st.seatsFilled--;
+    if(who) st.placedInRoom[who.course] = Math.max(0, (st.placedInRoom[who.course] || 0) - 1);
+  }
+  function undoJournal(){
+    for(let i = journal.length - 1; i >= 0; i--){
+      const [st, r, c, who, wasPlace] = journal[i];
+      if(wasPlace){ st.grid[r][c] = null; st.seatsFilled--; st.placedInRoom[who.course] = Math.max(0, (st.placedInRoom[who.course] || 0) - 1); }
+      else { st.grid[r][c] = who; st.seatsFilled++; st.placedInRoom[who.course] = (st.placedInRoom[who.course] || 0) + 1; }
+    }
+    journal = [];
   }
 
   // Try to move `student` (currently at fromSt/fromR/fromC, or nowhere yet if fromSt is null)
@@ -612,6 +634,7 @@ function backtrackPlaceUnplaced(states, unplaced){
     for(const st of states){
       for(let r=0; r<st.R; r++){
         for(let c=0; c<st.C; c++){
+          if(++steps > STEP_LIMIT) return false;
           if(fromSt === st && r === fromR && c === fromC) continue;
           if(st.grid[r][c]) continue; // must be empty
           const key = seatKey(st, r, c);
@@ -630,6 +653,7 @@ function backtrackPlaceUnplaced(states, unplaced){
     for(const st of states){
       for(let r=0; r<st.R; r++){
         for(let c=0; c<st.C; c++){
+          if(++steps > STEP_LIMIT) return false;
           if(fromSt === st && r === fromR && c === fromC) continue;
           if(st.grid[r][c]) continue;
           const key = seatKey(st, r, c);
@@ -654,11 +678,123 @@ function backtrackPlaceUnplaced(states, unplaced){
   }
 
   unplaced.forEach(student => {
+    steps = 0; journal = [];
     const ok = relocateToSafeSeat(student, null, -1, -1, 0, new Set());
     if(ok) placed.push(student);
+    else undoJournal(); // failed or out of budget: put every neighbour back where it was
   });
 
   return placed;
+}
+
+/* ===================== last resort: relaxed seating (never leave anyone without a seat) =====
+   If strict rules and the rescue pass still leave students unplaced while empty seats exist
+   (typical when one course is more than about half of all seats), seat them anyway in the
+   least-bad seat instead of leaving them out: fewest same-course neighbours, with a left/right
+   neighbour counted worse (3) than a diagonal one (1). Ties go to the emptiest room, so the
+   compromise is spread out, not piled into one room. One linear scan per student, so it
+   cannot hang. Students seated this way are counted and reported so invigilators can watch them.
+=============================================================================================== */
+function relaxedPlaceUnplaced(states, unplaced){
+  const W_SIDE = 3, W_DIAG = 1;   // left/right neighbour is worse than a diagonal one
+  const seatCost = (st, r, c, course) => {
+    let k = 0;
+    for(const nc of [c-1, c+1]){
+      if(nc < 0 || nc >= st.C) continue;
+      for(const nr of [r-1, r, r+1]){
+        if(nr < 0 || nr >= st.R) continue;
+        const o = st.grid[nr][nc];
+        if(o && o.course === course) k += (nr === r) ? W_SIDE : W_DIAG;
+      }
+    }
+    return k;
+  };
+  const empties = [];
+  states.forEach(st => { for(let r=0;r<st.R;r++) for(let c=0;c<st.C;c++) if(!st.grid[r][c]) empties.push({ st, r, c }); });
+  const used = new Uint8Array(empties.length);
+  const put = (e, stu) => { const x = empties[e]; x.st.grid[x.r][x.c] = stu; };
+  const clr = e => { const x = empties[e]; x.st.grid[x.r][x.c] = null; };
+  const fillOf = st => st.seatsFilled / (st.R*st.C);
+
+  // 1) greedy: hardest courses (most unseated students) first, each into its least-bad seat;
+  //    ties go to the emptiest room so any compromise is spread out.
+  const cnt = {}; unplaced.forEach(u => { cnt[u.course] = (cnt[u.course]||0) + 1; });
+  const order = unplaced.slice().sort((x,y) => cnt[y.course] - cnt[x.course]);
+  const items = [];
+  for(const student of order){
+    let best = -1, bestScore = Infinity, bestFill = Infinity;
+    for(let i=0;i<empties.length;i++){
+      if(used[i]) continue;
+      const x = empties[i];
+      const score = seatCost(x.st, x.r, x.c, student.course), fill = fillOf(x.st);
+      if(score < bestScore || (score === bestScore && fill < bestFill)){
+        best = i; bestScore = score; bestFill = fill;
+        if(score === 0 && fill === 0) break;
+      }
+    }
+    if(best < 0) break;                       // no empty seats left
+    used[best] = 1; put(best, student);
+    empties[best].st.seatsFilled++;
+    items.push({ student, e: best });
+  }
+
+  // 2) local search over ONLY these leftover students (everyone already seated strictly stays
+  //    exactly where they are, so roll-number runs are untouched): move a student to a seat with
+  //    fewer same-course neighbours, or swap two of them, until nothing improves (time-boxed).
+  items.forEach(it => { empties[it.e].st.seatsFilled--; });
+  const t0 = Date.now(), BUDGET_MS = 250;
+  let improved = true, pass = 0;
+  while(improved && pass++ < 30 && Date.now() - t0 < BUDGET_MS){
+    improved = false;
+    for(let i=0;i<items.length;i++){
+      const it = items[i], cur = empties[it.e];
+      clr(it.e);
+      let bestE = it.e, bestK = seatCost(cur.st, cur.r, cur.c, it.student.course);
+      if(bestK > 0){
+        for(let e=0;e<empties.length;e++){
+          if(used[e]) continue;
+          const x = empties[e], k = seatCost(x.st, x.r, x.c, it.student.course);
+          if(k < bestK){ bestK = k; bestE = e; if(k === 0) break; }
+        }
+      }
+      if(bestE !== it.e){ used[it.e] = 0; used[bestE] = 1; it.e = bestE; improved = true; }
+      put(it.e, it.student);
+    }
+    for(let i=0;i<items.length && Date.now() - t0 < BUDGET_MS;i++){
+      for(let j=i+1;j<items.length;j++){
+        const A = items[i], B = items[j];
+        if(A.student.course === B.student.course) continue;
+        const pair = (ea, ea_s, eb, eb_s) => {
+          const xa = empties[ea], xb = empties[eb];
+          let k = seatCost(xa.st, xa.r, xa.c, ea_s.course);
+          put(ea, ea_s);
+          k += seatCost(xb.st, xb.r, xb.c, eb_s.course);
+          clr(ea);
+          return k;
+        };
+        clr(A.e); clr(B.e);
+        const before = pair(A.e, A.student, B.e, B.student);
+        const after  = pair(B.e, A.student, A.e, B.student);
+        if(after < before){ const t = A.e; A.e = B.e; B.e = t; improved = true; }
+        put(A.e, A.student); put(B.e, B.student);
+      }
+    }
+  }
+  items.forEach(it => {
+    const x = empties[it.e];
+    x.st.seatsFilled++;
+    x.st.placedInRoom[it.student.course] = (x.st.placedInRoom[it.student.course] || 0) + 1;
+  });
+  let withSideBySide = 0;
+  items.forEach(it => {
+    const x = empties[it.e];
+    for(const nc of [x.c-1, x.c+1]){
+      if(nc < 0 || nc >= x.st.C) continue;
+      const o = x.st.grid[x.r][nc];
+      if(o && o.course === it.student.course){ withSideBySide++; break; }
+    }
+  });
+  return { placed: items.length, withSideBySide };
 }
 
 const ALLOC_ALGORITHMS = {
@@ -707,8 +843,24 @@ function computeQualityMetrics(states){
 // students into ground-floor-flagged rooms first, then allocates everyone else into
 // all rooms (including any leftover seats in those same ground-floor rooms) using the
 // column-fill algorithm above.
-function runFullAllocation(roomsIn, studentsIn, strategy){
-  const algo = (ALLOC_ALGORITHMS[strategy] || ALLOC_ALGORITHMS.column).fn;
+// Strict feasibility: under the neighbour rule a course can use at most every other column of a
+// room (same course may only repeat straight down a column), i.e. ceil(cols/2) * rows seats per room.
+function strictFeasibility(roomsIn, studentsIn){
+  const cap = roomsIn.reduce((n, r) => n + Math.ceil(r.cols / 2) * r.rows, 0);
+  const cnt = {};
+  studentsIn.forEach(s => { cnt[s.course] = (cnt[s.course] || 0) + 1; });
+  let course = null, size = 0;
+  Object.keys(cnt).forEach(c => { if(cnt[c] > size){ size = cnt[c]; course = c; } });
+  return { infeasible: size > cap, course, size, cap, shortfall: Math.max(0, size - cap) };
+}
+
+function withTune(tune, fn){
+  const prev = ALLOC_TUNE; ALLOC_TUNE = tune;
+  try { return fn(); } finally { ALLOC_TUNE = prev; }
+}
+
+// Strict part of the pipeline: ground-floor pass, column fill, backtrack rescue.
+function strictPipeline(roomsIn, studentsIn, algo){
   const groundRooms = roomsIn.filter(r => r.groundFloor);
   const illStudents = studentsIn.filter(s => s.groundFloor);
   const otherStudents = studentsIn.filter(s => !s.groundFloor);
@@ -727,15 +879,54 @@ function runFullAllocation(roomsIn, studentsIn, strategy){
   const remainingStudents = [...illUnplacedOnGround, ...otherStudents];
   let pass2 = algo(roomsIn, remainingStudents, presetStates);
 
-  // Recursive backtrack rescue pass: some students may still show as unplaced even though
-  // scattered empty seats exist (partial columns, a course that ran dry mid-column, etc).
-  // Try to seat each of them into any anti-copy-safe seat, recursively relocating
-  // conflicting neighbours out of the way when needed.
+  // Recursive backtrack rescue (step-limited, so it can never hang the page).
   let rescuedCount = 0;
   if(pass2.unplaced.length){
     const rescued = backtrackPlaceUnplaced(pass2.states, pass2.unplaced);
     if(rescued.length){
       rescuedCount = rescued.length;
+      const rebuilt = finalizeAllocation(pass2.states, remainingStudents);
+      pass2 = { ...pass2, allocation: rebuilt.allocation, unplaced: rebuilt.unplaced };
+    }
+  }
+  return { pass2, remainingStudents, rescuedCount, illStudents, groundRooms, illUnplacedOnGround };
+}
+
+function runFullAllocation(roomsIn, studentsIn, strategy){
+  const algo = (ALLOC_ALGORITHMS[strategy] || ALLOC_ALGORITHMS.column).fn;
+  const feas = strictFeasibility(roomsIn, studentsIn);
+
+  // 1) Default layout (same as before).
+  let best = withTune({}, () => strictPipeline(roomsIn, studentsIn, algo));
+  let retryNote = '';
+
+  // 2) Smart retry: only when the default layout leaves people for the fallback AND the strict
+  //    rule is actually achievable. Try big-courses-first and different course-queue starts;
+  //    keep whichever seats the most students strictly. Nobody already seated is ever moved
+  //    out of roll order by this - each attempt is a complete, ordered layout of its own.
+  if(best.pass2.unplaced.length && !feas.infeasible){
+    const t0 = Date.now();
+    const nCourses = new Set(studentsIn.map(s => s.course)).size;
+    const tunes = [{ bigFirst:true, queue:true }];
+    for(let k=1; k<Math.min(nCourses, 10); k++) tunes.push({ rot:k, queue:true });
+    let tried = 0;
+    for(const tune of tunes){
+      if(Date.now() - t0 > 1500) break;
+      tried++;
+      const cand = withTune(tune, () => strictPipeline(roomsIn, studentsIn, algo));
+      if(cand.pass2.unplaced.length < best.pass2.unplaced.length) best = cand;
+      if(!best.pass2.unplaced.length){ retryNote = 'smart retry found a layout that seats everyone under the strict rule'; break; }
+    }
+  }
+
+  let { pass2, remainingStudents, rescuedCount, illStudents, groundRooms, illUnplacedOnGround } = best;
+
+  // 3) Last resort: leftover students get the least-bad seats (minimised by local search) and are reported.
+  let relaxedCount = 0, relaxedSideBySide = 0;
+  if(pass2.unplaced.length){
+    const rel = relaxedPlaceUnplaced(pass2.states, pass2.unplaced);
+    if(rel.placed){
+      relaxedCount = rel.placed; relaxedSideBySide = rel.withSideBySide;
       const rebuilt = finalizeAllocation(pass2.states, remainingStudents);
       pass2 = { ...pass2, allocation: rebuilt.allocation, unplaced: rebuilt.unplaced };
     }
@@ -749,7 +940,7 @@ function runFullAllocation(roomsIn, studentsIn, strategy){
 
   const quality = computeQualityMetrics(pass2.states);
 
-  return { allocation: pass2.allocation, unplaced: pass2.unplaced, groundFloorNote, quality, rescuedCount };
+  return { allocation: pass2.allocation, unplaced: pass2.unplaced, groundFloorNote, quality, rescuedCount, relaxedCount, relaxedSideBySide, feas, retryNote };
 }
 
 
@@ -1052,6 +1243,8 @@ async function confirmImportStudents(p){
     return;
   }
   let added = 0, skipped = 0, i = 0, hadGroundFloorColumn = !!m.groundFloor;
+  const byReg = new Map(students.map(s => [s.regno.toLowerCase(), s]));
+  let idCounter = nextId(students);
   p.rows.forEach(r => {
     i++;
     const slno = parseInt(m.slno ? r[m.slno] : '', 10) || i;
@@ -1062,9 +1255,9 @@ async function confirmImportStudents(p){
     const subject = tidy(m.subject ? r[m.subject] : '');
     const groundFloor = m.groundFloor ? truthyFlag(r[m.groundFloor]) : false;
     if(regno !== '' && course !== ''){
-      const existing = students.find(s=>s.regno.toLowerCase()===regno.toLowerCase());
+      const existing = byReg.get(regno.toLowerCase());
       if(existing){ existing.name = name; existing.course = course; existing.subject = subject; existing.slno = slno; if(hadGroundFloorColumn) existing.groundFloor = groundFloor; }
-      else students.push({ id: nextId(students), slno, regno, name, course, subject, groundFloor });
+      else { const ns = { id: idCounter++, slno, regno, name, course, subject, groundFloor }; students.push(ns); byReg.set(regno.toLowerCase(), ns); }
       added++;
     } else skipped++;
   });
@@ -1345,7 +1538,6 @@ function buildDisplayAllocation(){
 
 function renderAllocate(){
   const roomCount = rooms.length, studentCount = students.length;
-  const selCount = selectedRooms().length, selSeats = selectedRooms().reduce((n,r)=>n+r.rows*r.cols,0);
   const { allocation, courses } = buildDisplayAllocation();
   const courseColorMap = courseColors(courses);
 
@@ -1370,28 +1562,12 @@ function renderAllocate(){
       <label style="font-size:.82rem;font-weight:600;display:flex;align-items:center">Exam</label>
       <input type="text" id="exam-name" value="${esc(examName)}" placeholder="e.g. B Tech S8 (R,S) Regular" onchange="setExamName(this.value)">
     </div>
-    ${roomCount ? `
-    <div style="margin:.2rem 0 .8rem">
-      <div style="display:flex;align-items:center;gap:.5rem;flex-wrap:wrap;margin-bottom:.35rem">
-        <span style="font-size:.82rem;font-weight:600">Rooms to use</span>
-        <span class="chip chip-wait" style="font-weight:600">${selCount} of ${roomCount} selected · ${selSeats} seats</span>
-        <button class="btn btn-ghost btn-sm" style="margin-left:auto" onclick="setAllocRoomsAll(true)">Select all</button>
-        <button class="btn btn-ghost btn-sm" onclick="setAllocRoomsAll(false)">Clear</button>
-      </div>
-      <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:.35rem;max-height:200px;overflow-y:auto;border:1px solid var(--border);border-radius:8px;padding:.5rem">
-        ${rooms.map(r => `
-        <label style="display:flex;align-items:center;gap:.45rem;font-size:.8rem;cursor:pointer">
-          <input type="checkbox" style="width:auto" ${excludedRoomIds.includes(r.id) ? '' : 'checked'} onchange="toggleAllocRoom(${r.id}, this.checked)">
-          <span>Room ${esc(r.name)} <span style="color:var(--text3)">(${r.rows*r.cols})${r.groundFloor ? ' · GF' : ''}</span></span>
-        </label>`).join('')}
-      </div>
-    </div>` : ''}
     <label style="display:flex;align-items:center;gap:.5rem;font-size:.82rem;font-weight:600;margin:.2rem 0 .8rem;cursor:pointer">
       <input type="checkbox" ${includeQr ? 'checked' : ''} onchange="setIncludeQr(this.checked)" style="width:auto">
       Include QR code in PDFs (top-right of every page) <span style="font-weight:400;color:var(--text3)">(students scan it to find their room &amp; seat)</span>
     </label>
     <div class="row-actions">
-      <button class="btn btn-primary" onclick="runAllocationClick()" ${(!selCount||!studentCount) ? 'disabled' : ''}>⚡ Run Allocation</button>
+      <button class="btn btn-primary" onclick="runAllocationClick()" ${(!roomCount||!studentCount) ? 'disabled' : ''}>⚡ Run Allocation</button>
       ${run ? `
         <button class="btn btn-green" onclick="printExport('display')" title="Large, clean seat charts for notice boards">🖨 Display PDF</button>
         <button class="btn btn-green" onclick="printExport('asis')" title="Full sheets with attendance block and summary">🖨 As-is PDF (with attendance)</button>
@@ -1522,7 +1698,32 @@ function seatClick(room, r, c){
   moveSeat(selSeat, pos);
 }
 
+/* ===================== anti-malpractice violation finder =====================
+   A violation = two students of the SAME course seated left/right (side-by-side) or on a diagonal.
+   Same course straight above/below in one column is allowed. Computed live from the current seating,
+   so it also reflects manual swaps. */
+function findViolations(rd){
+  const R = rd.R, C = rd.C, grid = {};
+  rd.seats.forEach(x => { if(x.regno) grid[x.col_idx + '_' + x.row_idx] = x; });
+  const marks = {}, pairs = [];
+  const mark = (c, r, kind) => { const k = c + '_' + r; if(marks[k] !== 'side') marks[k] = kind; };
+  for(let c=0;c<C-1;c++) for(let r=0;r<R;r++){
+    const a = grid[c + '_' + r]; if(!a) continue;
+    for(const dr of [-1,0,1]){
+      const nr = r + dr; if(nr < 0 || nr >= R) continue;
+      const b = grid[(c+1) + '_' + nr];
+      if(b && b.course === a.course){
+        const kind = dr === 0 ? 'side' : 'diag';
+        mark(c, r, kind); mark(c+1, nr, kind);
+        pairs.push({ kind, course: a.course, a: seatId(r,c), ar: a.regno, b: seatId(nr,c+1), br: b.regno });
+      }
+    }
+  }
+  return { marks, pairs, seats: Object.keys(marks).length };
+}
+
 function renderRoomGridCard(rd, courseColorMap){
+  const vio = findViolations(rd);
   const room = rd.room, R = rd.R, C = rd.C;
   const byPos = {};
   rd.seats.forEach(seat => { byPos[`${seat.col_idx}_${seat.row_idx}`] = seat; });
@@ -1542,8 +1743,9 @@ function renderRoomGridCard(rd, courseColorMap){
       const dnd = `data-room="${room.id}" ondragover="seatDragOver(event)" ondragleave="seatDragLeave(event)" ondrop="seatDrop(event,${room.id},${r},${c})" onclick="seatClick(${room.id},${r},${c})"`;
       if(seat && seat.regno){
         const col = courseColorMap[seat.course] || '#aaa';
-        cells += `<div class="seat filled${isSel?' sel':''}" draggable="true" ondragstart="seatDragStart(event,${room.id},${r},${c})" ondragend="seatDragEnd(event)" ${dnd} title="Drag onto another seat to swap" style="width:${cellW}px;min-width:${cellW}px;background:${hexLight(col)};border-color:${col}">
-          <div class="seat-sid">${sid}</div>
+        const vk = vio.marks[`${c}_${r}`];
+        cells += `<div class="seat filled${isSel?' sel':''}${vk ? ' viol-'+vk : ''}" draggable="true" ondragstart="seatDragStart(event,${room.id},${r},${c})" ondragend="seatDragEnd(event)" ${dnd} title="Drag onto another seat to swap" style="width:${cellW}px;min-width:${cellW}px;background:${hexLight(col)};border-color:${col}">
+          <div class="seat-sid">${sid}</div>${vk ? `<span class="viol-flag" title="Same-course neighbour (${vk === 'side' ? 'side-by-side' : 'diagonal'})">⚠</span>` : ''}
           <div class="seat-reg">${esc(seat.regno)}</div>
           <div class="seat-sub" style="background:${col}">${esc(seat.course)}</div>
         </div>`;
@@ -1557,7 +1759,7 @@ function renderRoomGridCard(rd, courseColorMap){
   return `
   <div class="room-card">
     <div class="room-header">Room ${esc(room.name)}${room.session ? ' ('+esc(room.session)+')' : ''}
-      <span>${filled}/${R*C} seats</span></div>
+      <span>${vio.seats ? `<b style="color:#d92d20">⚠ ${vio.seats} seat(s) flagged</b> · ` : ''}${filled}/${R*C} seats</span></div>
     <div class="seat-grid-wrap">
       <div class="seat-col-labels">${colLabels}</div>
       ${rowsHtml}
@@ -1778,22 +1980,19 @@ function dateLineHtml(){
 }
 async function runAllocationClick(){
   swapHistory.length = 0; selSeat = null;
-  const useRooms = selectedRooms();
-  if(!useRooms.length || !students.length){
-    window.__allocNotice = !rooms.length || !students.length
-      ? 'Add at least one room and one student before running allocation.'
-      : 'Tick at least one room to use for allocation.';
+  if(!rooms.length || !students.length){
+    window.__allocNotice = 'Add at least one room and one student before running allocation.';
     render();
     return;
   }
-  const roomsForAlgo = useRooms.map(r => ({ id:r.id, name:r.name, session:r.session, rows:r.rows, cols:r.cols, groundFloor: !!r.groundFloor }));
+  const roomsForAlgo = rooms.map(r => ({ id:r.id, name:r.name, session:r.session, rows:r.rows, cols:r.cols, groundFloor: !!r.groundFloor }));
   const studentsForAlgo = students.map(s => ({ id:s.id, regno:s.regno, name:s.name, course:s.course, subject:s.subject||'', groundFloor: !!s.groundFloor }));
 
-  const { allocation, unplaced, groundFloorNote, quality, rescuedCount } = runFullAllocation(roomsForAlgo, studentsForAlgo, allocStrategy);
+  const { allocation, unplaced, groundFloorNote, quality, rescuedCount, relaxedCount, relaxedSideBySide, feas, retryNote } = runFullAllocation(roomsForAlgo, studentsForAlgo, allocStrategy);
   const totalSeats = allocation.reduce((s,rd)=>s+rd.R*rd.C,0);
 
   // Flatten to the same shape allocate.php built for display (seats keyed by room, in original room order).
-  const displayAlloc = useRooms.map(room => {
+  const displayAlloc = rooms.map(room => {
     const rd = allocation.find(a => a.room.id === room.id);
     const seats = [];
     if(rd){
@@ -1822,6 +2021,7 @@ async function runAllocationClick(){
     groundFloorNote,
     strategy: allocStrategy,
     quality,
+    relaxedCount: relaxedCount || 0,
   };
   await saveRun();
 
@@ -1834,6 +2034,13 @@ async function runAllocationClick(){
     : `All ${students.length} students allocated.`;
   if(rescuedCount){
     noticeMsg += ` (Backtrack rescue seated ${rescuedCount} student(s) initially left unplaced.)`;
+  }
+  if(retryNote){ noticeMsg += ` (${retryNote}.)`; }
+  if(feas && feas.infeasible){
+    noticeMsg += ` Strict rule is impossible here: course ${feas.course} has ${feas.size} students but the selected rooms can hold at most ${feas.cap} of one course without same-course neighbours (short by ${feas.shortfall}). Adding rooms or columns would avoid rule-breaking seats.`;
+  }
+  if(relaxedCount){
+    noticeMsg += ` ${relaxedCount} student(s) could not be seated under the strict neighbour rule (one course is too large for the seats available), so they were given the least-bad free seat${relaxedSideBySide ? ` — ${relaxedSideBySide} of them sit beside a same-course student, so please watch those seats` : ''}.`;
   }
   if(groundFloorNote){
     noticeMsg += groundFloorNote.noGroundRooms
@@ -1943,7 +2150,11 @@ const ExcelExport = (() => {
     return { rooms, codes, subjName, lastRow: row - 1 };
   }
   const countIn = (room, code) => room.seats.filter(s => s.course === code).length;
-  const rollRef = (room, s) => { const side = s.col_idx % 2; return `ROLL!${side ? 'I' : 'C'}${room.r1 + room.sides[side].indexOf(s)}`; };
+  const rollRef = (room, s) => {
+    const side = s.col_idx % 2;
+    if(!room._idx){ room._idx = [new Map(), new Map()]; room.sides.forEach((l, k) => l.forEach((x, i) => room._idx[k].set(x, i))); }
+    return `ROLL!${side ? 'I' : 'C'}${room.r1 + room._idx[side].get(s)}`;
+  };
 
   /* ---- ROLL ---- */
   function buildRoll(wb, M, titleLine) {
@@ -2021,7 +2232,7 @@ const ExcelExport = (() => {
   /* ---- one sheet per room ---- */
   function buildRoom(wb, M, room, name, titleLine) {
     const ws = wb.addWorksheet(name);
-    const R = room.rd.R, C = Math.max(room.rd.C, 4), seatAt = (r, c) => room.seats.find(s => s.row_idx === r && s.col_idx === c);
+    const R = room.rd.R, C = Math.max(room.rd.C, 4), seatMap = new Map(room.seats.map(s => [s.row_idx + ',' + s.col_idx, s])), seatAt = (r, c) => seatMap.get(r + ',' + c);
     for (let c = 1; c <= C; c++) ws.getColumn(c).width = 17;
     const span = colL(C);
     ws.mergeCells(`A1:${span}1`); ws.getCell('A1').value = { formula: 'ROLL!A1', result: titleLine }; style(ws.getCell('A1'), { font: 'Calibri', size: 12, bold: true, h: 'center', border: false });
@@ -2088,7 +2299,7 @@ const ExcelExport = (() => {
     const M = model();
     if (!M.rooms.length) throw new Error('No seated students to export — run the allocation first.');
     const titleLine = [dotDate(examDate), examSession].filter(Boolean).join(' ') || 'SEATING ARRANGEMENT';
-    const wb = new ExcelJS.Workbook(); wb.creator = 'Exam Seating Allocator'; wb.created = new Date();
+    const wb = new ExcelJS.Workbook(); wb.creator = 'Exam Seating Allocator'; wb.company = clgName(); wb.created = new Date();
     wb.calcProperties = { fullCalcOnLoad: true };
     const used = new Set(['roll', 'seating count', 'faculty reqt']);
     buildRoll(wb, M, titleLine);
@@ -2181,8 +2392,8 @@ function decodeAll(hash){
   const json = tag === 'c='
     ? pako.inflateRaw(b43Dec(body), { to:'string' })
     : pako.inflate(_b64urlDec(body), { to:'string' });
-  const [date, rooms] = JSON.parse(json);
-  return { date, rooms: rooms.map(([name,session,R,C,cellStr]) => {
+  const [date, rooms, college] = JSON.parse(json);
+  return { date, college: college || '', rooms: rooms.map(([name,session,R,C,cellStr]) => {
     const cells = cellStr.split(';');
     const seats = [];
     for(let r=0;r<R;r++) for(let c=0;c<C;c++) seats.push({ label: seatId(r,c), regno: cells[r*C+c] || '' });
@@ -2237,7 +2448,7 @@ function renderViewer(){
   const all = [];
   d.rooms.forEach((rm,ri) => rm.seats.forEach((s,si) => { if(s.regno) all.push({ regno:s.regno, room:rm.name, session:rm.session, seat:s.label, ri, si }); }));
   all.sort((a,b)=>a.regno.localeCompare(b.regno, undefined, { numeric:true, sensitivity:'base' }));
-  document.title = 'Exam Seating';
+  document.title = (d.college || clgName()) + ' — Exam Seating';
   document.body.style.cssText = 'margin:0;background:#eef1f6;font-family:Arial,Helvetica,sans-serif;color:#161b25';
   document.body.innerHTML = `
   <style>
@@ -2264,7 +2475,7 @@ function renderViewer(){
     table.v-g td.hit{background:#fbf3da;border:2px solid #c9a227;font-weight:bold}
     .v-sid{font-size:9px;color:#8991a3}
   </style>
-  <div class="v-head"><h1>GOVT. COLLEGE OF ENGINEERING, KANNUR</h1><p>Examination Seating${d.date ? ' · ' + esc(formatDate(d.date)) : ''}</p></div>
+  <div class="v-head"><h1>${esc((d.college || clgName()).toUpperCase())}</h1><p>Examination Seating${d.date ? ' · ' + esc(formatDate(d.date)) : ''}</p></div>
   <div class="v-wrap">
     <input class="v-search" id="v-q" type="search" placeholder="Type your register number" autocomplete="off">
     <div class="v-res" id="v-res"></div>
@@ -2319,8 +2530,8 @@ function printStudentList(){
     <div class="page">
       <div class="band">
         <div class="band-top">
-          <img class="band-logo" src="${COLLEGE_LOGO}" alt="College logo">
-          <div class="band-titles"><h1>GOVT. COLLEGE OF ENGINEERING, KANNUR</h1><p class="band-sub2">STUDENT-WISE SEATING LIST</p></div>
+          ${logoHtml(true)}
+          <div class="band-titles"><h1>${clgUpper()}</h1><p class="band-sub2">STUDENT-WISE SEATING LIST</p></div>
           <div class="band-logo-spacer"></div>
         </div>
         ${dateLineHtml()}
@@ -2382,7 +2593,12 @@ function printExport(mode){
   const titleLine = [dotDate(examDate), examSession].filter(Boolean).join(' ');
   const subjName = {};
   allocation.forEach(rd => rd.seats.forEach(s => { if(s.course && s.subject && !subjName[s.course]) subjName[s.course] = s.subject; }));
-  const seatAt = (rd, r, c) => rd.seats.find(s => s.row_idx === r && s.col_idx === c);
+  const _seatMaps = new WeakMap(); // cache kept outside the saved data
+  const seatAt = (rd, r, c) => {
+    let m = _seatMaps.get(rd);
+    if(!m){ m = new Map(rd.seats.map(s => [s.row_idx + ',' + s.col_idx, s])); _seatMaps.set(rd, m); }
+    return m.get(r + ',' + c);
+  };
 
   // qrModules excludes the quiet zone; the SVG includes 4 modules each side
   const qrTotal = qrModules + 8;
@@ -2392,16 +2608,16 @@ function printExport(mode){
   const header = (withQr) => `
   <div class="band${withQr && headerQrOk ? ' hasqr' : ''}" style="--qrw:${hdrW.toFixed(1)}mm">
     <div class="band-top">
-      <img class="band-logo" src="${COLLEGE_LOGO}" alt="">
+      ${logoHtml(false)}
       <div class="band-titles">
-        <div class="clg">GOVT. COLLEGE OF ENGINEERING, KANNUR</div>
+        <div class="clg">${clgUpper()}</div>
         <div class="dt">${esc(titleLine || 'SEATING ARRANGEMENT')}</div>
         ${examName ? `<div class="en">${esc(examName)}</div>` : ''}
       </div>
     </div>
     ${withQr && qrSvg ? (headerQrOk
-      ? `<div class="band-qr"><span class="qrbox"><span class="qr">${qrSvg}</span></span></div>`
-      : '') : ''}
+      ? `<div class="band-qr"><span class="qrtxt">Scan to find<br>your room<br>&amp; seat</span><span class="qrbox"><span class="qr">${qrSvg}</span></span></div>`
+      : `<div class="band-qr nobig"><span class="qrtxt"><br><br><br></span></div>`) : ''}
   </div>`;
 
   /* ---------- one seating chart per room ---------- */
@@ -2413,13 +2629,13 @@ function printExport(mode){
     const entries = Object.entries(counts).sort((a,b) => b[1] - a[1]);
     const multi = entries.length > 1;   // B&W: course code is printed in each seat instead of a colour
     const avail = isDisplay ? 204 : 138;                       // mm available for the grid
-    const rowH = Math.max(8, Math.min(isDisplay ? 30 : 20, (avail - (R + 1) * 2.2) / Math.max(R, 1)));
+    const rowH = Math.max(6.5, Math.min(isDisplay ? 30 : 18, (avail - (R + 1) * 2.2) / Math.max(R, 1)));
     const compact = rowH < 12;
     // font size that keeps the longest reg. no. on ONE line inside a cell
     const cellW = (190 - 4 - (C + 1) * 2.2) / Math.max(C, 1);          // mm
     const maxLen = Math.max(8, ...rd.seats.map(x => String(x.regno || '').length));
     const inner = cellW - 6 - (compact ? (multi ? 18 : 7) : 0);                         // minus border/padding (and the inline label)
-    const fs = Math.max(8, Math.min(isDisplay ? 20 : 16, (inner / (maxLen * 0.6)) * 3.78));
+    const fs = Math.max(7, Math.min(isDisplay ? 17 : 13.5, (inner / (maxLen * 0.64)) * 3.78));
     let rows = '';
     for(let r = 0; r < R; r++){
       let cells = '';
@@ -2451,7 +2667,7 @@ function printExport(mode){
       <div class="legend">${legend}</div>
       <table class="seatgrid" style="--fs:${fs.toFixed(1)}px">${rows}</table>
       ${attn}
-      <div class="footer"><span>Govt. College of Engineering, Kannur</span><span>Seats: ${used}/${R*C}</span></div>
+      <div class="footer"><span>${esc(clgName())}</span><span>Seats: ${used}/${R*C}</span></div>
     </section>`;
   };
 
@@ -2540,11 +2756,11 @@ function printExport(mode){
   .band-top{display:flex;align-items:center;gap:12px}
   .band-logo{width:72px;height:72px;object-fit:contain;flex-shrink:0;filter:grayscale(1) contrast(1.2)}
   .band-titles{flex:1;text-align:center}
-  .clg{font-size:13px;font-weight:bold;letter-spacing:.09em}
+  .clg{font-size:11px;letter-spacing:.09em}
   .dt{font-size:24px;font-weight:bold;letter-spacing:.05em;margin-top:2px}
-  .en{font-size:13px;margin-top:2px}
+  .en{font-size:11.5px;margin-top:2px}
   .band.hasqr{min-height:calc(var(--qrw,25mm) + 6mm)}
-  .band.hasqr .band-top{padding-right:calc(var(--qrw,25mm) + 6mm)}
+  .band.hasqr .band-top{padding-right:calc(var(--qrw,25mm) + 28mm)}
   .band-qr{position:absolute;right:2px;top:50%;transform:translateY(-50%);display:flex;align-items:center;gap:8px}
   .qrtxt{font-size:11px;font-weight:bold;line-height:1.3;text-align:right}
   .qrbox{display:block;width:var(--qrw,25mm);background:#fff;padding:0;flex-shrink:0}
@@ -2553,40 +2769,40 @@ function printExport(mode){
   .roomstrip{display:flex;align-items:center;justify-content:center;gap:12px;border-bottom:1px solid #000;padding:6px 14px}
   .rl{font-size:12px;letter-spacing:.22em;font-weight:bold}
   .rn{font-size:30px;font-weight:bold;padding:0 18px;border-radius:8px;line-height:1.35;border:2px solid #000}
-  .meta{font-size:13px}
+  .meta{font-size:11px}
   .legend{display:flex;gap:5px;flex-wrap:wrap;justify-content:center;padding:6px 14px 2px}
-  .chip{font-size:12px;border:1px solid #000;padding:2px 10px;border-radius:9px}
+  .chip{font-size:10px;border:1px solid #000;padding:1px 9px;border-radius:9px}
   table.seatgrid{width:calc(100% - 4mm);margin:0 2mm;border-collapse:separate;border-spacing:2.2mm;table-layout:fixed}
-  table.seatgrid td{border:1.2px solid #000;border-radius:4px;padding:1mm 2mm;vertical-align:middle;overflow:hidden}
-  table.seatgrid td.em{border:.8px dashed #777}
-  .sl{display:flex;justify-content:space-between;font-size:10px;font-weight:600;color:#000}
-  .cc{font-size:9px;margin-left:4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-  .rg{display:block;font-size:var(--fs,12px);font-weight:800;white-space:nowrap;letter-spacing:.02em}
+  table.seatgrid td{border:.8px solid #000;border-radius:4px;padding:1mm 2mm;vertical-align:middle;overflow:hidden}
+  table.seatgrid td.em{border:.6px dashed #aaa}
+  .sl{display:flex;justify-content:space-between;font-size:8.5px;color:#333}
+  .cc{font-size:7px;margin-left:4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .rg{display:block;font-size:var(--fs,12px);font-weight:bold;white-space:nowrap;letter-spacing:.01em}
   td.cp .sl,td.cp .rg{display:inline}
   td.cp .sl{margin-right:6px}
   td.cp .cc{margin-left:3px}
   .dsp .sl{font-size:10px}
   .attn-wrap{padding:3mm 4mm 0;break-inside:avoid}
-  table.attn{width:68%;border-collapse:collapse;font-size:12.5px}
+  table.attn{width:68%;border-collapse:collapse;font-size:11px}
   table.attn th,table.attn td{border:1px solid #000;padding:6px 8px;text-align:left}
   table.attn td{height:8mm}
   table.attn td.c{text-align:center}
   table.attn tr.sig td{height:14mm;font-weight:bold}
   .note{font-size:11px;font-weight:bold;margin-top:5px}
-  .footer{display:flex;justify-content:space-between;border-top:.5px solid #000;font-size:10.5px;padding:4px 2px;margin-top:3mm}
-  table.rolltbl{width:100%;border-collapse:collapse;table-layout:fixed;font-size:9.5px;margin-top:3mm}
-  table.rolltbl th{border:1px solid #000;padding:1.6mm;font-size:9.5px}
-  table.rolltbl td{border:.5px solid #555;padding:1.1mm 1.5mm;vertical-align:middle;overflow-wrap:anywhere}
+  .footer{display:flex;justify-content:space-between;align-items:center;border-top:.5px solid #000;font-size:10px;padding:4px 2px;margin-top:3mm}
+  table.rolltbl{width:100%;border-collapse:collapse;table-layout:fixed;font-size:8px;margin-top:3mm}
+  table.rolltbl th{border:1px solid #000;padding:1.5mm;font-size:8px}
+  table.rolltbl td{border:.4px solid #888;padding:.9mm 1.5mm;vertical-align:middle;overflow-wrap:anywhere}
   table.rolltbl td.c{text-align:center}
-  table.rolltbl td.rgn{font-size:10.5px;font-weight:bold}
-  table.rolltbl td.rno{font-size:15px;font-weight:bold;text-align:center;border:1px solid #000}
+  table.rolltbl td.rgn{font-size:9px}
+  table.rolltbl td.rno{font-size:13px;font-weight:bold;text-align:center;border:1px solid #000}
   table.rolltbl tbody{break-inside:avoid}
   table.rolltbl tbody tr:first-child td{border-top:1px solid #000}
   table.rolltbl tbody tr:last-child td{border-bottom:1px solid #000}
   h3.ct{text-align:center;font-size:15px;letter-spacing:.12em;margin:4mm 0 3mm}
-  table.counttbl{margin:0 auto;border-collapse:collapse;font-size:13px;min-width:60%}
+  table.counttbl{margin:0 auto;border-collapse:collapse;font-size:11px;min-width:60%}
   table.counttbl th{border:1px solid #000;padding:5px 9px}
-  table.counttbl td{border:.5px solid #555;padding:5px 9px}
+  table.counttbl td{border:.4px solid #888;padding:5px 9px}
   table.counttbl td.c{text-align:center}
   table.counttbl td.b{font-weight:bold}
   table.counttbl tr.tot td{font-weight:bold;border-top:1.5px solid #000}
