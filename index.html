@@ -217,6 +217,7 @@ let pendingImport = null; // { type:'students'|'rooms', grid:[[...]], headerRow:
 const VIEWER_URL = 'https://hishamcode-hub.github.io/student_allocator/'; // fixed: hosted copy of this file that the QR code opens
 let viewerUrl = VIEWER_URL;
 let includeQr = true; // option: print the QR code on the Display PDF
+let excludedRoomIds = []; // rooms unticked in the Run Allocation card (new rooms are included by default)
 let publish = { enabled: false, mode: 'now', publishAt: null };
 async function savePublish(){ await dbSet('publish', publish); }
 let importSchemas = { students: [], rooms: [] }; // named, reusable column mappings per file "shape"
@@ -230,6 +231,7 @@ async function loadAll(){
   examName = await dbGet('exam_name', '');
   publish = await dbGet('publish', publish);
   includeQr = await dbGet('include_qr', true);
+  excludedRoomIds = await dbGet('alloc_excluded_rooms', []);
   allocStrategy = await dbGet('alloc_strategy', 'column');
   importSchemas = await dbGet('import_schemas', { students: [], rooms: [] });
   if(!importSchemas.students) importSchemas.students = [];
@@ -241,6 +243,17 @@ async function saveStudents(){ await dbSet('students', students); }
 async function saveRun(){ await dbSet('allocation_run', run); }
 async function saveExamDate(){ await dbSet('exam_date', examDate); }
 async function setIncludeQr(v){ includeQr = !!v; await dbSet('include_qr', includeQr); }
+async function saveExcludedRooms(){ await dbSet('alloc_excluded_rooms', excludedRoomIds); }
+function selectedRooms(){ return rooms.filter(r => !excludedRoomIds.includes(r.id)); }
+async function toggleAllocRoom(id, on){
+  excludedRoomIds = excludedRoomIds.filter(x => x !== id);
+  if(!on) excludedRoomIds.push(id);
+  await saveExcludedRooms(); render();
+}
+async function setAllocRoomsAll(on){
+  excludedRoomIds = on ? [] : rooms.map(r => r.id);
+  await saveExcludedRooms(); render();
+}
 async function saveAllocStrategy(){ await dbSet('alloc_strategy', allocStrategy); }
 async function setAllocStrategy(v){ allocStrategy = v; await saveAllocStrategy(); render(); }
 async function saveImportSchemas(){ await dbSet('import_schemas', importSchemas); }
@@ -1538,6 +1551,7 @@ function buildDisplayAllocation(){
 
 function renderAllocate(){
   const roomCount = rooms.length, studentCount = students.length;
+  const selCount = selectedRooms().length, selSeats = selectedRooms().reduce((n,r)=>n+r.rows*r.cols,0);
   const { allocation, courses } = buildDisplayAllocation();
   const courseColorMap = courseColors(courses);
 
@@ -1562,12 +1576,28 @@ function renderAllocate(){
       <label style="font-size:.82rem;font-weight:600;display:flex;align-items:center">Exam</label>
       <input type="text" id="exam-name" value="${esc(examName)}" placeholder="e.g. B Tech S8 (R,S) Regular" onchange="setExamName(this.value)">
     </div>
+    ${roomCount ? `
+    <div style="margin:.2rem 0 .8rem">
+      <div style="display:flex;align-items:center;gap:.5rem;flex-wrap:wrap;margin-bottom:.35rem">
+        <span style="font-size:.82rem;font-weight:600">Rooms to use</span>
+        <span class="chip chip-wait" style="font-weight:600">${selCount} of ${roomCount} selected · ${selSeats} seats</span>
+        <button class="btn btn-ghost btn-sm" style="margin-left:auto" onclick="setAllocRoomsAll(true)">Select all</button>
+        <button class="btn btn-ghost btn-sm" onclick="setAllocRoomsAll(false)">Clear</button>
+      </div>
+      <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:.35rem;max-height:200px;overflow-y:auto;border:1px solid var(--border);border-radius:8px;padding:.5rem">
+        ${rooms.map(r => `
+        <label style="display:flex;align-items:center;gap:.45rem;font-size:.8rem;cursor:pointer">
+          <input type="checkbox" style="width:auto" ${excludedRoomIds.includes(r.id) ? '' : 'checked'} onchange="toggleAllocRoom(${r.id}, this.checked)">
+          <span>Room ${esc(r.name)} <span style="color:var(--text3)">(${r.rows*r.cols})${r.groundFloor ? ' · GF' : ''}</span></span>
+        </label>`).join('')}
+      </div>
+    </div>` : ''}
     <label style="display:flex;align-items:center;gap:.5rem;font-size:.82rem;font-weight:600;margin:.2rem 0 .8rem;cursor:pointer">
       <input type="checkbox" ${includeQr ? 'checked' : ''} onchange="setIncludeQr(this.checked)" style="width:auto">
       Include QR code in PDFs (top-right of every page) <span style="font-weight:400;color:var(--text3)">(students scan it to find their room &amp; seat)</span>
     </label>
     <div class="row-actions">
-      <button class="btn btn-primary" onclick="runAllocationClick()" ${(!roomCount||!studentCount) ? 'disabled' : ''}>⚡ Run Allocation</button>
+      <button class="btn btn-primary" onclick="runAllocationClick()" ${(!selCount||!studentCount) ? 'disabled' : ''}>⚡ Run Allocation</button>
       ${run ? `
         <button class="btn btn-green" onclick="printExport('display')" title="Large, clean seat charts for notice boards">🖨 Display PDF</button>
         <button class="btn btn-green" onclick="printExport('asis')" title="Full sheets with attendance block and summary">🖨 As-is PDF (with attendance)</button>
@@ -1980,19 +2010,22 @@ function dateLineHtml(){
 }
 async function runAllocationClick(){
   swapHistory.length = 0; selSeat = null;
-  if(!rooms.length || !students.length){
-    window.__allocNotice = 'Add at least one room and one student before running allocation.';
+  const useRooms = selectedRooms();
+  if(!useRooms.length || !students.length){
+    window.__allocNotice = !rooms.length || !students.length
+      ? 'Add at least one room and one student before running allocation.'
+      : 'Tick at least one room to use for allocation.';
     render();
     return;
   }
-  const roomsForAlgo = rooms.map(r => ({ id:r.id, name:r.name, session:r.session, rows:r.rows, cols:r.cols, groundFloor: !!r.groundFloor }));
+  const roomsForAlgo = useRooms.map(r => ({ id:r.id, name:r.name, session:r.session, rows:r.rows, cols:r.cols, groundFloor: !!r.groundFloor }));
   const studentsForAlgo = students.map(s => ({ id:s.id, regno:s.regno, name:s.name, course:s.course, subject:s.subject||'', groundFloor: !!s.groundFloor }));
 
   const { allocation, unplaced, groundFloorNote, quality, rescuedCount, relaxedCount, relaxedSideBySide, feas, retryNote } = runFullAllocation(roomsForAlgo, studentsForAlgo, allocStrategy);
   const totalSeats = allocation.reduce((s,rd)=>s+rd.R*rd.C,0);
 
   // Flatten to the same shape allocate.php built for display (seats keyed by room, in original room order).
-  const displayAlloc = rooms.map(room => {
+  const displayAlloc = useRooms.map(room => {
     const rd = allocation.find(a => a.room.id === room.id);
     const seats = [];
     if(rd){
