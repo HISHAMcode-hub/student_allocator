@@ -2661,14 +2661,23 @@ function printExport(mode){
     rd.seats.forEach(s => { if(s.regno) counts[s.course] = (counts[s.course] || 0) + 1; });
     const entries = Object.entries(counts).sort((a,b) => b[1] - a[1]);
     const multi = entries.length > 1;   // B&W: course code is printed in each seat instead of a colour
-    const avail = isDisplay ? 204 : 138;                       // mm available for the grid
-    const rowH = Math.max(6.5, Math.min(isDisplay ? 30 : 18, (avail - (R + 1) * 2.2) / Math.max(R, 1)));
-    const compact = rowH < 12;
-    // font size that keeps the longest reg. no. on ONE line inside a cell
-    const cellW = (190 - 4 - (C + 1) * 2.2) / Math.max(C, 1);          // mm
     const maxLen = Math.max(8, ...rd.seats.map(x => String(x.regno || '').length));
-    const inner = cellW - 6 - (compact ? (multi ? 18 : 7) : 0);                         // minus border/padding (and the inline label)
-    const fs = Math.max(7, Math.min(isDisplay ? 17 : 13.5, (inner / (maxLen * 0.64)) * 3.78));
+    // Pick portrait or landscape per room, whichever gives the larger, more readable seat text.
+    const overhead = (headerQrOk ? hdrW + 7 : 24) + 17 + 10 + 11 + (isDisplay ? 0 : 66);   // band + room strip + legend + footer (+ attendance block)
+    const plan = land => {
+      const pw = land ? 281 : 194, ph = land ? 194 : 281;
+      const gridH = ph - overhead - 3;
+      const cellW = (pw - 4 - (C + 1) * 2.2) / Math.max(C, 1);          // mm
+      const cellH = (gridH - (R + 1) * 2.2) / Math.max(R, 1);           // mm
+      const compact = cellH < 9.5;
+      const innerW = cellW - 5 - (compact ? (multi ? 20 : 9) : 0);
+      const byW = (innerW / (maxLen * 0.62)) * 3.78;                    // px so the longest reg. no. stays on one line
+      const byH = cellH * 3.78 * (compact ? 0.52 : 0.40);
+      return { land, compact, cellH, fs: Math.max(7, Math.min(byW, byH, 44)) };
+    };
+    const pP = plan(false), pL = plan(true);
+    const P = pL.fs > pP.fs * 1.08 ? pL : pP;
+    const compact = P.compact, fs = P.fs;
     let rows = '';
     for(let r = 0; r < R; r++){
       let cells = '';
@@ -2681,7 +2690,7 @@ function printExport(mode){
           cells += `<td class="em"><span class="sl">${sid}</span></td>`;
         }
       }
-      rows += `<tr style="height:${rowH.toFixed(1)}mm">${cells}</tr>`;
+      rows += `<tr style="height:${(100 / R).toFixed(4)}%">${cells}</tr>`;
     }
     const legend = entries.map(([c,n]) => `<span class="chip"><b>${esc(c)}</b> · ${n}</span>`).join('');
     const attn = isDisplay ? '' : `
@@ -2694,11 +2703,11 @@ function printExport(mode){
         <div class="note">Note: Circle the absentee register numbers</div>
       </div>`;
     return `
-    <section class="page chart">
+    <section class="page chart fill ${P.land ? 'land' : 'port'}">
       ${header(true)}
       <div class="roomstrip"><span class="rl">ROOM</span><span class="rn">${esc(room.name)}</span><span class="meta">${used} students</span></div>
       <div class="legend">${legend}</div>
-      <table class="seatgrid" style="--fs:${fs.toFixed(1)}px">${rows}</table>
+      <div class="gridwrap"><table class="seatgrid" style="--fs:${fs.toFixed(1)}px">${rows}</table></div>
       ${attn}
       <div class="footer"><span>${esc(clgName())}</span><span>Seats: ${used}/${R*C}</span></div>
     </section>`;
@@ -2776,6 +2785,7 @@ function printExport(mode){
   <style>
   @page chart{size:A4 portrait;margin:8mm}
   @page roll{size:A4 landscape;margin:8mm}
+  @page chartL{size:A4 landscape;margin:8mm}
   *{box-sizing:border-box;margin:0;padding:0}
   /* Ink-saver: black on white only, no fills, hairline rules */
   body{font-family:Arial,Helvetica,sans-serif;color:#000;background:#fff;-webkit-print-color-adjust:economy;print-color-adjust:economy}
@@ -2783,6 +2793,12 @@ function printExport(mode){
   .page:last-child{break-after:auto}
   .page.chart{page:chart}
   .page.roll{page:roll}
+  /* Room chart: the page is a flex column; the seat grid takes ALL the space left over */
+  .page.fill{display:flex;flex-direction:column;overflow:hidden}
+  .page.fill.port{height:279mm}
+  .page.fill.land{page:chartL;height:192mm}
+  .page.fill .gridwrap{flex:1 1 auto;min-height:0;display:flex}
+  .page.fill .attn-wrap,.page.fill .footer,.page.fill .band,.page.fill .roomstrip,.page.fill .legend{flex:0 0 auto}
   .toolbar{padding:10px 14px}
   @media print{.toolbar{display:none}}
   .band{position:relative;padding:4px 2px 6px;border-bottom:1.5px solid #000}
@@ -2805,16 +2821,15 @@ function printExport(mode){
   .meta{font-size:11px}
   .legend{display:flex;gap:5px;flex-wrap:wrap;justify-content:center;padding:6px 14px 2px}
   .chip{font-size:10px;border:1px solid #000;padding:1px 9px;border-radius:9px}
-  table.seatgrid{width:calc(100% - 4mm);margin:0 2mm;border-collapse:separate;border-spacing:2.2mm;table-layout:fixed}
-  table.seatgrid td{border:.8px solid #000;border-radius:4px;padding:1mm 2mm;vertical-align:middle;overflow:hidden}
+  table.seatgrid{width:calc(100% - 4mm);height:100%;margin:0 2mm;border-collapse:separate;border-spacing:2.2mm;table-layout:fixed}
+  table.seatgrid td{border:1px solid #000;border-radius:4px;padding:1mm 2mm;vertical-align:middle;overflow:hidden}
   table.seatgrid td.em{border:.6px dashed #aaa}
-  .sl{display:flex;justify-content:space-between;font-size:8.5px;color:#333}
-  .cc{font-size:7px;margin-left:4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .sl{display:flex;justify-content:space-between;font-size:max(9px,calc(var(--fs,12px)*.5));color:#222;font-weight:bold;margin-bottom:.6mm}
+  .cc{font-size:max(7px,calc(var(--fs,12px)*.42));margin-left:4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .rg{display:block;font-size:var(--fs,12px);font-weight:bold;white-space:nowrap;letter-spacing:.01em}
   td.cp .sl,td.cp .rg{display:inline}
   td.cp .sl{margin-right:6px}
   td.cp .cc{margin-left:3px}
-  .dsp .sl{font-size:10px}
   .attn-wrap{padding:3mm 4mm 0;break-inside:avoid}
   table.attn{width:68%;border-collapse:collapse;font-size:11px}
   table.attn th,table.attn td{border:1px solid #000;padding:6px 8px;text-align:left}
